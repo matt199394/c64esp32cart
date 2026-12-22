@@ -58,3 +58,6 @@ firmware_backup/
 /tools/emu/sam_player_test.inc
 # credenziali locali dello sketch Televideo separato
 /esp32Televideo/secrets.h
+
+# cache Python dei tool
+__pycache__/

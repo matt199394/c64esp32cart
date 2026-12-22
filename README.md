@@ -471,8 +471,9 @@ the PC clock in the C64 CIA2 TOD (`PAGINA nnn` + `n/m` subpage indicator).
 Subpages are selected with Left/Right arrows (or F3/F5 / `.` `,`) and the
 gateway maps the 0-based index to the RAI API subpage value (holes included).
 
-1. On the PC: `python3 televideo_server.py --port 8080` (see
-   [`TELEVIDEO.md`](TELEVIDEO.md) for the script path and firewall notes);
+1. On the PC: `pip install -r tools/requirements-televideo.txt` then
+   `tools/televideo_server.sh` (or `python3 tools/televideo_server.py --port
+   8080`; see [`TELEVIDEO.md`](TELEVIDEO.md) for firewall notes);
 2. set `televideoHost` / `televideoPort` in `secrets.h`;
 3. build the C64 PRG: `acme televideo.asm` -> `televideo.prg` (mock build for
    VICE: `acme -DMOCK=1 televideo.asm` -> `televideo_mock.prg`).

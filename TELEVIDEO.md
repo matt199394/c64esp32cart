@@ -2,15 +2,15 @@
 
 Il C64 non scarica direttamente da RAI: l'ESP32 riceve la richiesta dal C64 e
 scarica la pagina già decodificata dal gateway HTTP sul PC
-(`/home/matteo/lavoro/esp32televideo/televideo_server.py`).
+(`tools/televideo_server.py` in questo repository).
 
 ## 1. Server sul PC
 
 Sulla stessa rete Wi-Fi/LAN dell'ESP32:
 
 ```bash
-cd /home/matteo/lavoro/esp32televideo
-python3 televideo_server.py --port 8080
+pip install -r tools/requirements-televideo.txt
+tools/televideo_server.sh          # oppure: python3 tools/televideo_server.py --port 8080
 ```
 
 Il server stampa il proprio IP (es. `192.168.1.163`). Se l'IP del PC cambia,

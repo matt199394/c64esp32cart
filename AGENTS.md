@@ -67,9 +67,11 @@ Contesto operativo per Pi. Per il diario completo della sessione vedi
   - artefatti aggiornati: `boot_sd.prg` (3104 byte, sha256 `7e5d6eb7...`) e
     `W27C512_c64esp8kBOOT.bin` (sha256 `42227b91...`, programmata su 27C512
     con minipro, read-back identico).
-- **Televideo**: comando 120 + gateway LAN sul PC (`TELEVIDEO.md`,
-  `televideo.asm`, `tools/televideo_fetch.sh`, sketch separato
-  `esp32Televideo/`); `secrets.example.h` ha `televideoHost`/`televideoPort`.
+- **Televideo**: comando 120 + gateway LAN sul PC versionato in
+  `tools/televideo_server.py` (+ `teletext_ocr.py`, `teletext_font.py`,
+  `televideo_tty.py`, `requirements-televideo.txt`, `televideo_server.sh`),
+  `TELEVIDEO.md`, `televideo.asm`, `tools/televideo_fetch.sh`, sketch separato
+  `esp32Televideo/`; `secrets.example.h` ha `televideoHost`/`televideoPort`.
 
 Nota: i PRG del menu (`espnewsauto.prg`, `espsamauto.prg`) e le immagini
 EPROM/build locali non sono tracciati (vedi `.gitignore`), vanno rigenerati

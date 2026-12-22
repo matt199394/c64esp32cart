@@ -174,7 +174,7 @@ nmi
         beq .complete
 .notdata
         cmp #1
-        bne .complete
+        bne .async
         ldy RYINDEX
         lda $df00
         sta ptr2,y
@@ -198,6 +198,8 @@ nmi
         sta RXFULL
 .exit   +popreg
         rti
+.async  inc autoFlag
+        jmp .exit
 
 ; ---------------------------------------------------------------------------
 ;  Handshake e ricezione
@@ -280,10 +282,13 @@ wait_wrap   !byte 0
 
 variant     !byte 0
 menu_t0     !byte 0
+autoFlag    !byte 0
+exromDone   !byte 0
 
 ; nomi dei PRG in screen code (1..26 = a..z, 46 = '.'), terminatore 128
 name_normal !byte 5,19,16,14,5,23,19,1,21,20,15,46,16,18,7,128   ; espnewsauto.prg
 name_sam    !byte 5,19,16,19,1,13,1,21,20,15,46,16,18,7,128      ; espsamauto.prg
+name_empty  !byte 128
 
 ; ---------------------------------------------------------------------------
 ;  Menu di avvio: 1 = menu normale, 2 = SAM
@@ -304,12 +309,17 @@ menu_boot
 
         lda #0
         sta variant
-.wait   jsr $ffe4                           ; GETIN: aspetta 1 o 2 (niente timeout)
-        beq .wait
+menu_wait
+        lda autoFlag
+        beq .waitkey
+        jmp auto_launch
+.waitkey
+        jsr $ffe4                           ; GETIN: aspetta 1 o 2 (niente timeout)
+        beq menu_wait
         cmp #$31                            ; '1'
         beq .show
         cmp #$32                            ; '2'
-        bne .wait
+        bne menu_wait
         lda #1
         sta variant
 .show   lda #1                              ; colore del testo (CHROUT scrive
@@ -380,6 +390,189 @@ mprint  stx ptr1
 
 msg_load_norm !pet "loading espnewsauto.prg", 13, 0
 msg_load_sam  !pet "loading espsamauto.prg", 13, 0
+
+; ---------------------------------------------------------------------------
+;  Autolaunch dal PC (senza avviare il menu)
+;  Chiamato da menu_wait quando arriva un NMI dall'ESP32 (autoFlag), oppure
+;  dal player SID del bootstrap per cambiare file durante la riproduzione.
+;  Usa gli stessi comandi del menu: 112 (EXROM alto), 51 (nome vuoto ->
+;  l'ESP32 sostituisce il file appena caricato in /upload/), 53 (file).
+; ---------------------------------------------------------------------------
+auto_launch
+        lda #0
+        sta autoFlag
+        lda exromDone
+        bne .exrom_ok
+        lda #112                            ; EXROM alto: EPROM via, resta RAM
+        sta OPTION
+        jsr receive_buffer
+        jsr wait_rx_long
+        lda #1
+        sta exromDone
+.exrom_ok
+        lda #<name_empty                    ; nome vuoto = file autolaunch
+        sta ptr2
+        lda #>name_empty
+        sta ptr2+1
+        lda #51
+        sta OPTION
+        jsr send_buffer
+
+        lda #0
+        sta $033c                           ; flag SID: lo mette il cmd 53
+        lda #53
+        sta OPTION
+        jsr receive_buffer
+        jsr wait_rx_long
+
+        lda $033c
+        bne auto_sid                        ; cmd 53 ha mandato i 6 byte SID
+
+        ; --- PRG: chiedi l'entry, prepara BASIC e salta ---
+        lda #60
+        sta OPTION
+        jsr receive_buffer
+        jsr wait_rx_long
+        lda PRG_ENTRY
+        ora PRG_ENTRY+1
+        beq auto_basic
+        lda #$37
+        sta $01
+        ldx #$fb                            ; KERNAL/BASIC in $e3bf scrive $01FC/
+        txs                                 ; $01FD: la pila deve stare sotto
+        jsr $e453                           ; vettori BASIC
+        jsr $e3bf                           ; TXTTAB/MEMSIZ (RAM pulita)
+        jsr $a659                           ; CLR
+        jsr $a533                           ; rilega le righe BASIC
+        lda #0
+        sta $cc
+        jmp (PRG_ENTRY)
+
+auto_basic
+        lda #$37
+        sta $01
+        jmp $e37b                           ; BASIC warm start
+
+; ---------------------------------------------------------------------------
+;  SID nel bootstrap: riceve i dati (cmd 55), suona con IRQ raster e
+;  SPACE torna al menu di avvio; un nuovo upload durante il brano viene
+;  avviato al volo (auto_sid_loop -> auto_launch).
+; ---------------------------------------------------------------------------
+auto_sid
+        lda $033d                           ; init lo/hi
+        sta sid_init_call+1
+        lda $033e
+        sta sid_init_call+2
+        lda $033f                           ; play lo/hi
+        sta sid_play_call+1
+        lda $0340
+        sta sid_play_call+2
+        ora $033f
+        bne .hasplay
+        lda #<no_play                       ; play = 0: ci pensa l'init
+        sta sid_play_call+1
+        lda #>no_play
+        sta sid_play_call+2
+.hasplay
+        lda #$36                            ; BASIC ROM off: $A000-$BFFF RAM
+        sta $01
+        lda #55                             ; dati SID
+        sta OPTION
+        jsr receive_buffer
+        jsr wait_rx_long
+        sei
+        lda #$35                            ; tutta RAM + I/O per init/play
+        sta $01
+        lda #<irq_sid
+        sta $0314
+        lda #>irq_sid
+        sta $0315
+        lda #53
+        sta $d012
+        lda #$7f
+        sta $dc0d
+        lda #$1b
+        sta $d011
+        lda #$01
+        sta $d019
+        sta $d01a
+        lda #0
+        tax
+        tay
+sid_init_call
+        jsr $1000
+        lda #$36
+        sta $01
+        cli
+auto_sid_loop
+        lda autoFlag
+        bne .reload
+        jsr $ffe4
+        cmp #32                             ; SPACE: ferma
+        beq .stop
+        jmp auto_sid_loop
+.reload
+        lda #0
+        sta autoFlag
+        jsr boot_sid_stop
+        jmp auto_launch
+.stop
+        jsr boot_sid_stop
+        lda #0
+        sta variant
+        jmp menu_wait
+
+no_play rts
+
+irq_sid
+        asl $d019
+        inc $d020
+        lda #$35
+        sta $01
+sid_play_call
+        jsr $1003
+        lda #$36
+        sta $01
+        dec $d020
+        jmp $ea31
+
+boot_sid_stop
+        sei
+        lda #$ff
+        sta $d019
+        lda #0
+        sta $d01a
+        lda #$31
+        sta $0314
+        lda #$ea
+        sta $0315
+        lda #0
+        ldy #25
+.sl     sta $d400-1,y
+        dey
+        bne .sl
+        jsr $ff84                           ; IOINIT (CIA, ecc.)
+        lda #$37
+        sta $01
+        lda #$1b
+        sta $d011
+        lda #$15
+        sta $d018
+        lda #$c8
+        sta $d016
+        lda $dd00
+        and #$fc
+        ora #$03
+        sta $dd00
+        lda #$00
+        sta $d015                           ; sprite off
+        sta $d021                           ; sfondo nero
+        lda #$0e
+        sta $d020                           ; bordo azzurro
+        lda #1
+        sta $cc
+        cli
+        rts
 
 !ifdef DBGBOOT {
 ; X = colore bordo, A = carattere PETSCII da stampare a schermo

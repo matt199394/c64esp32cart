@@ -15,3 +15,8 @@ String openweatherLon = "xxxxx";
 
 // --- NewsAPI: https://newsapi.org (serve solo per la fonte "NewsAPI")
 String newsApiKey = "YOUR_NEWSAPI_KEY";
+
+// --- Televideo LAN: gateway Python sul PC (televideo_server.py)
+// Inserire l'IP del PC sulla rete locale e la porta del server.
+const char *televideoHost = "192.168.1.163";
+const unsigned int televideoPort = 8080;

@@ -23,6 +23,60 @@ Contesto operativo per Pi. Per il diario completo della sessione vedi
 - Firmware ESP32 principale attualmente flashato: `c64esp32Cart`
 - Firmware `audio_test` e `comms_test` sono solo prove separate, non attivi
 
+## Stato al 2026-12-22 (upload dal PC + autolaunch, bootstrap EPROM)
+
+**Funzionante e verificato su hardware:**
+
+- **Upload HTTP dal PC** (`c64esp32Cart/c64esp32Cart.ino`):
+  - il webserver gira in un task FreeRTOS dedicato sul **core 0**; il core 1
+    resta libero di servire il bus C64. Accesso alla SD serializzato con
+    mutex ricorsivo `sdMutex` (`SdGuard`), stato autolaunch con `autoMux`.
+  - pagina web `http://<ip-esp32>/` (drag & drop + barra di avanzamento,
+    HTML in `AU_HTML` PROGMEM) e `curl -F "file=@gioco.prg" http://<ip>/upload`.
+  - accetta `.prg` e `.sid` (max 65535 byte), salva in `/upload/<nome>`
+    (nome sanitizzato max 37 caratteri); i `.sid` vengono rifiutati se non
+    sono rilocati in `$4000-$BFFF` (controllo header PSID/RSID).
+  - log seriale: `UPLOAD: ...`, `AUTO: lancio /upload/...`,
+    `AUTO: cambio SID /upload/...`.
+- **Autolaunch nel menu C64** (`c64esp32cart.asm`):
+  - NMI con `rxState=0` imposta `autoFlag`; `main_loop` e il loop directory
+    lo controllano -> `auto_launch` manda cmd 51 con nome vuoto (l'ESP32
+    sostituisce il file appena caricato) e poi 53/60 per il PRG o 53/56/55
+    per il SID.
+  - SID mentre suona un altro SID: il loop di `play_SID` controlla
+    `autoFlag` e manda cmd 68; il firmware serve il nuovo SID da `/upload`
+    (se e' un PRG ferma il SID, torna al menu e lo lancia).
+  - prima di lanciare un PRG il menu ripristina vettori/puntatori BASIC
+    (`$e453`, `$e3bf`, poi `CLR`/relink): un SID rilocato puo' sporcare lo
+    zero page e mandare il PRG in READY.
+  - `TXBUFFER` spostato nel cassette buffer (`$0342`); `CODE_END=$CFFF`
+    (1 byte libero in `$C000-$CFFF`).
+- **Bootstrap EPROM / SD2IEC** (`boot_loader.inc`, menu generato da
+  `tools/make_boot_menu.py` -> `boot_menu.inc`):
+  - anche il menu di avvio (`PRESS 1 OR 2`) accetta upload dal PC: NMI ->
+    `autoFlag` -> `auto_launch` (cmd 112, 51 vuoto, 53); il PRG viene
+    eseguito direttamente (cmd 60 + init BASIC con pila a `$FB`, altrimenti
+    `$e3bf` sovrascrive il return address); il SID viene suonato da un player
+    raster incluso nel bootstrap (cmd 55; `SPACE` torna al menu di avvio; un
+    nuovo upload durante il brano cambia file al volo).
+  - testo aggiunto al menu di avvio: `ESP32 WAITING FOR PRG OR SID` /
+    `OVER LOCAL NETWORK`.
+  - fix: quando il bootstrap chiede `espnewsauto.prg`/`espsamauto.prg` il
+    firmware riporta `currentDir` a `/` (dopo un autolaunch restava `/upload`
+    e il menu non veniva trovato).
+  - artefatti aggiornati: `boot_sd.prg` (3104 byte, sha256 `7e5d6eb7...`) e
+    `W27C512_c64esp8kBOOT.bin` (sha256 `42227b91...`, programmata su 27C512
+    con minipro, read-back identico).
+- **Televideo**: comando 120 + gateway LAN sul PC versionato in
+  `tools/televideo_server.py` (+ `teletext_ocr.py`, `teletext_font.py`,
+  `televideo_tty.py`, `requirements-televideo.txt`, `televideo_server.sh`),
+  `TELEVIDEO.md`, `televideo.asm`, `tools/televideo_fetch.sh`, sketch separato
+  `esp32Televideo/`; `secrets.example.h` ha `televideoHost`/`televideoPort`.
+
+Nota: i PRG del menu (`espnewsauto.prg`, `espsamauto.prg`) e le immagini
+EPROM/build locali non sono tracciati (vedi `.gitignore`), vanno rigenerati
+con `acme` e copiati sulla SD / programmati nella 27C512.
+
 ## Hardware
 
 - MH ET LIVE ESP32MiniKit / ESP32-WROOM-32

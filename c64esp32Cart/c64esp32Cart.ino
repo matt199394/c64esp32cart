@@ -27,6 +27,7 @@
  *
 */
 #include <WiFi.h>
+#include <WebServer.h>
 #include <NTPClient.h>
 #include <HTTPClient.h>
 #include <WiFiUdp.h>
@@ -223,6 +224,46 @@ String hex_value = "";
 String response = "";
 String currentDir = "";
 String parentDir = "";
+
+// ---------------------------------------------------------------------------
+// Upload HTTP dal PC -> SD dell'ESP32 + autolaunch sul C64
+//   GET  /            pagina web con form (multipart/form-data)
+//   POST /upload      file .prg o .sid -> /upload/<nome>, poi NMI al C64
+// Il C64, nel suo main_loop (o nella directory), vede autoFlag e chiede il
+// file con i comandi 51 (nome vuoto = sostituito da autoName) e 53.
+// ---------------------------------------------------------------------------
+static WebServer auServer(80);
+static File auFile;
+static bool auActive = false;
+static bool auOk = false;
+static bool auOpened = false;
+static bool auIsSid = false;
+static size_t auSize = 0;
+static String auName = "";
+static String auErr = "";
+static bool auStarted = false;
+static volatile bool autoPending = false; // file caricato, in attesa del C64
+static volatile bool autoNotify = true;   // da mandare NMI appena il C64 e' fermo
+static volatile bool autoIsSid = false;
+static volatile size_t autoSize = 0;
+static char autoName[64] = "";
+static portMUX_TYPE autoMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t lastC64Activity = 0;
+#define AU_MAX_SIZE 65535
+
+// Mutex ricorsivo per la SD: il webserver gira sul core 0, il bus C64 sul
+// core 1; entrambi possono leggere/scrivere la SD.
+static SemaphoreHandle_t sdMutex = NULL;
+static void sdLock() {
+  if (sdMutex) xSemaphoreTakeRecursive(sdMutex, portMAX_DELAY);
+}
+static void sdUnlock() {
+  if (sdMutex) xSemaphoreGiveRecursive(sdMutex);
+}
+struct SdGuard {
+  SdGuard() { sdLock(); }
+  ~SdGuard() { sdUnlock(); }
+};
 
 // ********************************
 // **        OUTPUTS             **
@@ -491,6 +532,7 @@ String buildDirectoryListing(File folder) {
 }
 
 void buildDirectoryList() {
+  SdGuard sdg;
   File dir = SD.open(currentDir);
   if (!dir) {
     Serial.print("error opening ");
@@ -508,6 +550,7 @@ void buildDirectoryList() {
 }
 
 void enterDirectory(const String &path) {
+  SdGuard sdg;
   String normalized = normalizePath(path);
   File dir = SD.open(normalized);
   if (!dir) {
@@ -1509,6 +1552,7 @@ static int d64ReadSeq(File &f, uint8_t t, uint8_t s, uint8_t *buf, int maxLen) {
 
 static void buildD64List() {
   if (d64ListReady) return;
+  SdGuard sdg;
   d64Files.clear();
 
   const char *dirs[] = { "/petscii-art", "/" };
@@ -1540,6 +1584,7 @@ static void buildD64List() {
 }
 
 static bool loadNextSeqImage() {
+  SdGuard sdg;
   buildD64List();
   if (d64Files.empty()) return false;
 
@@ -1581,6 +1626,7 @@ static bool seqListReady = false;
 //   nome.seq<TAB>dimensione<TAB>origine<TAB>nome CBM
 //   /petscii-seq/nome.seq
 static bool readSeqListFile(const char *path) {
+  SdGuard sdg;
   seqFiles.clear();
   File f = SD.open(path);
   if (!f) return false;
@@ -1607,6 +1653,7 @@ static bool readSeqListFile(const char *path) {
 
 static void buildSeqList() {
   if (seqListReady) return;
+  SdGuard sdg;
   seqFiles.reserve(1024);
 
   // 1) manifest.txt creato da tools/extract_seq.py: un solo file da leggere.
@@ -1663,6 +1710,7 @@ static void buildSeqList() {
 }
 
 static bool sendSeqFile(const String &path) {
+  SdGuard sdg;
   File f = SD.open(path);
   if (!f) return false;
 
@@ -1960,12 +2008,349 @@ void  infoSID() {
 
 }
 
+
+// ******************************************************************************
+// Upload HTTP (WebServer) + autolaunch
+// ******************************************************************************
+static String auSanitize(const String &raw) {
+  int dot = raw.lastIndexOf('.');
+  if (dot < 0) return "";
+  String base = raw.substring(0, dot);
+  String ext = raw.substring(dot);
+  String clean;
+  for (int i = 0; i < (int)base.length() && clean.length() < 33; i++) {
+    char c = base[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_' || c == '-') {
+      clean += c;
+    }
+  }
+  String extClean;
+  for (int i = 0; i < (int)ext.length() && extClean.length() < 4; i++) extClean += ext[i];
+  if (clean.length() == 0) return "";
+  return clean + extClean;
+}
+
+// Accetta solo SID gia' rilocati in area sicura ($4000-$BFFF).
+static bool auCheckSid(const String &path, String &why) {
+  SdGuard sdg;
+  File f = SD.open(path);
+  if (!f) { why = "SID: apertura fallita"; return false; }
+  size_t fsz = f.size();
+  uint8_t hdr[0x7c];
+  int n = f.read(hdr, sizeof(hdr));
+  if (fsz < 0x76 || n < 0x76) {
+    f.close();
+    why = "SID: header troppo corto";
+    return false;
+  }
+  if (memcmp(hdr, "PSID", 4) != 0 && memcmp(hdr, "RSID", 4) != 0) {
+    f.close();
+    why = "SID: magic PSID/RSID mancante";
+    return false;
+  }
+  uint16_t dataOff = ((uint16_t)hdr[6] << 8) | hdr[7];
+  if (dataOff < 0x76 || dataOff > fsz) dataOff = 0x7c;
+  uint16_t loadStart = ((uint16_t)hdr[8] << 8) | hdr[9];
+  uint32_t dataStart = dataOff;
+  if (loadStart == 0) {
+    f.seek(dataOff);
+    int lo = f.read();
+    int hi = f.read();
+    if (lo < 0 || hi < 0) {
+      f.close();
+      why = "SID: load address mancante";
+      return false;
+    }
+    loadStart = (uint16_t)lo | ((uint16_t)hi << 8);
+    dataStart = dataOff + 2;
+  }
+  f.close();
+  if (dataStart >= fsz) {
+    why = "SID: offset dati non valido";
+    return false;
+  }
+  uint32_t dataLen = fsz - dataStart;
+  uint32_t loadEnd = (uint32_t)loadStart + dataLen - 1;
+  if (loadStart < 0x4000 || loadEnd > 0xBFFF) {
+    why = "SID non rilocato: serve load in $4000-$BFFF";
+    return false;
+  }
+  Serial.printf("UPLOAD: SID range $%04X-$%04X\n", loadStart, (unsigned)loadEnd);
+  return true;
+}
+
+static const char AU_HTML[] PROGMEM = R"HTML(<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>C64 ESP32 CART - Upload</title>
+<style>
+:root{--bg:#0b0d16;--panel:#141a2b;--line:#2c3a5e;--cyan:#6fe3ff;--yellow:#ffe66d;--red:#ff5a6e;--green:#62ff9b;--text:#e8eefc}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(circle at 50% 0%,#1b2440,var(--bg) 55%);color:var(--text);font-family:"Courier New",ui-monospace,monospace;display:flex;justify-content:center;align-items:flex-start;padding:28px 14px}
+.card{width:min(720px,100%);background:var(--panel);border:3px solid #3d56a8;border-radius:10px;box-shadow:0 0 0 3px #0d1326,0 0 26px rgba(77,130,255,.35);overflow:hidden}
+header{padding:16px 20px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,#1c2746,#141a2b)}
+h1{margin:0;font-size:20px;letter-spacing:2px;color:var(--yellow);text-transform:uppercase}
+.sub{color:#9fb2d8;font-size:13px;margin-top:4px}
+.body{padding:20px}
+.drop{border:2px dashed #4d6bb5;border-radius:8px;padding:30px 18px;text-align:center;transition:.15s;cursor:pointer;background:#101626}
+.drop:hover,.drop.over{border-color:var(--cyan);background:#16233d;box-shadow:inset 0 0 20px rgba(111,227,255,.12)}
+.drop .ico{font-size:30px;color:var(--cyan)}
+.drop strong{display:block;margin:8px 0 4px}
+.drop small{color:#93a6cc}
+.file{margin-top:14px;padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:#101626;display:none;font-size:14px;word-break:break-all}
+.file b{color:var(--yellow)}
+.actions{display:flex;gap:10px;margin-top:14px;align-items:center;flex-wrap:wrap}
+button{font:inherit;font-weight:bold;letter-spacing:1px;border:0;border-radius:6px;padding:11px 16px;cursor:pointer;background:linear-gradient(180deg,#ffd84d,#e3a81d);color:#281c00;box-shadow:0 2px 0 #7d5a00}
+button:hover{filter:brightness(1.06)}
+button:disabled{opacity:.45;cursor:not-allowed;filter:none}
+button.ghost{background:#22304f;color:var(--cyan);box-shadow:0 2px 0 #0d162a;border:1px solid #3b538c}
+.bar{height:14px;margin-top:14px;border:1px solid var(--line);border-radius:99px;background:#0c1120;overflow:hidden;display:none}
+.bar > i{display:block;height:100%;width:0;background:linear-gradient(90deg,#40c9ff,#62ff9b);transition:width .08s linear}
+.status{margin-top:12px;font-size:14px;min-height:20px;white-space:pre-wrap}
+.ok{color:var(--green)} .err{color:var(--red)} .info{color:var(--cyan)}
+.notes{margin-top:18px;padding-top:14px;border-top:1px solid var(--line);color:#9fb2d8;font-size:12.5px;line-height:1.55}
+.notes code{color:var(--yellow);background:#0d1324;padding:1px 5px;border-radius:4px}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<main class="card">
+<header>
+<h1>C64 ESP32 CART</h1>
+<div class="sub">Invia PRG / SID alla SD e avviali subito sul C64</div>
+</header>
+<div class="body">
+<div id="drop" class="drop" tabindex="0">
+<div class="ico">&#8679;</div>
+<strong>Trascina qui un file PRG o SID</strong>
+<small>oppure clicca per sceglierlo</small>
+</div>
+<input id="file" type="file" accept=".prg,.sid" class="hidden">
+<div id="fileBox" class="file"></div>
+<div class="actions">
+<button id="send" disabled>Invia e avvia sul C64</button>
+<button id="clear" class="ghost" type="button">Annulla</button>
+</div>
+<div id="bar" class="bar"><i></i></div>
+<div id="status" class="status info">Nessun file selezionato.</div>
+<div class="notes">
+<b>PRG</b>: massimo 65535 byte, viene salvato in <code>/upload</code> e avviato come dal menu.<br>
+<b>SID</b>: deve essere gia' rilocato in <code>$4000-$BFFF</code>; parte subito, <code>SPACE</code> torna al menu.<br>
+Il C64 deve trovarsi nel menu (principale o directory). Il server gira sul core 0 dell'ESP32.<br>
+Alternativa da terminale: <code>curl -F "file=@gioco.prg" http://IP-ESP32/upload</code>
+</div>
+</div>
+</main>
+<script>
+const drop=document.getElementById('drop'),fileInput=document.getElementById('file'),
+fileBox=document.getElementById('fileBox'),sendBtn=document.getElementById('send'),
+clearBtn=document.getElementById('clear'),bar=document.getElementById('bar'),
+barFill=bar.querySelector('i'),statusEl=document.getElementById('status');
+let selected=null;
+const MAX=65535;
+function setStatus(msg,cls){statusEl.textContent=msg;statusEl.className='status '+(cls||'info');}
+function human(n){if(n<1024)return n+' byte';if(n<1048576)return (n/1024).toFixed(1)+' KB';return (n/1048576).toFixed(2)+' MB';}
+function esc(s){return s.replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));}
+function pick(f){
+ if(!f)return;
+ const name=f.name||'',low=name.toLowerCase();
+ if(!low.endsWith('.prg')&&!low.endsWith('.sid')){setStatus('Formato non valido: scegli un file .prg o .sid.','err');return;}
+ if(f.size<3){setStatus('File troppo corto.','err');return;}
+ if(f.size>MAX){setStatus('File troppo grande: massimo '+MAX+' byte.','err');return;}
+ selected=f;
+ fileBox.style.display='block';
+ fileBox.innerHTML='File selezionato: <b>'+esc(name)+'</b> ('+human(f.size)+')';
+ sendBtn.disabled=false;
+ bar.style.display='none';barFill.style.width='0%';
+ setStatus(low.endsWith('.sid')?'SID pronto: verra\' controllato che sia rilocato in $4000-$BFFF.':'PRG pronto per l\'invio.','info');
+}
+drop.addEventListener('click',()=>fileInput.click());
+drop.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();fileInput.click();}});
+drop.addEventListener('dragover',e=>{e.preventDefault();drop.classList.add('over');});
+drop.addEventListener('dragleave',()=>drop.classList.remove('over'));
+drop.addEventListener('drop',e=>{e.preventDefault();drop.classList.remove('over');pick(e.dataTransfer.files[0]);});
+fileInput.addEventListener('change',()=>pick(fileInput.files[0]));
+clearBtn.addEventListener('click',()=>{selected=null;fileInput.value='';fileBox.style.display='none';sendBtn.disabled=true;bar.style.display='none';setStatus('Nessun file selezionato.','info');});
+sendBtn.addEventListener('click',()=>{
+ if(!selected)return;
+ const f=selected,fd=new FormData();
+ fd.append('file',f,f.name);
+ const xhr=new XMLHttpRequest();
+ xhr.open('POST','/upload');
+ sendBtn.disabled=true;clearBtn.disabled=true;
+ bar.style.display='block';barFill.style.width='0%';
+ setStatus('Invio di '+f.name+'...','info');
+ xhr.upload.onprogress=e=>{
+   if(e.lengthComputable){
+     const pct=Math.round(e.loaded/e.total*100);
+     barFill.style.width=pct+'%';
+     setStatus('Invio di '+f.name+': '+pct+'% ('+human(e.loaded)+' / '+human(e.total)+')','info');
+   }
+ };
+ xhr.onload=()=>{
+   const txt=(xhr.responseText||'').trim();
+   if(xhr.status===200){
+     barFill.style.width='100%';
+     setStatus(txt||'Upload completato.','ok');
+     selected=null;fileInput.value='';fileBox.style.display='none';
+     sendBtn.disabled=true;
+   }else{
+     setStatus(txt||('Errore HTTP '+xhr.status),'err');
+     sendBtn.disabled=false;
+   }
+   clearBtn.disabled=false;
+ };
+ xhr.onerror=()=>{setStatus('Errore di rete: ESP32 non raggiungibile.','err');sendBtn.disabled=false;clearBtn.disabled=false;};
+ xhr.send(fd);
+});
+</script>
+</body>
+</html>)HTML";
+
+static void auHandleRoot() {
+  auServer.send_P(200, PSTR("text/html"), AU_HTML);
+}
+
+static void auUploadHandler() {
+  HTTPUpload &up = auServer.upload();
+
+  if (up.status == UPLOAD_FILE_START) {
+    if (auFile) auFile.close();
+    auActive = true;
+    auOk = false;
+    auOpened = false;
+    auIsSid = false;
+    auSize = 0;
+    auErr = "";
+    auName = auSanitize(up.filename);
+    String lower = auName;
+    lower.toLowerCase();
+    if (auName.length() == 0 ||
+        !(lower.endsWith(".prg") || lower.endsWith(".sid"))) {
+      auErr = "estensione ammessa: .prg o .sid";
+      Serial.printf("UPLOAD: nome non valido '%s'\n", up.filename.c_str());
+      return;
+    }
+    auIsSid = lower.endsWith(".sid");
+    {
+      SdGuard sdg;
+      SD.mkdir("/upload");
+      File f = SD.open("/upload/" + auName, FILE_WRITE);
+      if (!f) {
+        auErr = "apertura file sulla SD fallita";
+        Serial.printf("UPLOAD: SD.open fallita per /upload/%s\n", auName.c_str());
+        return;
+      }
+      auFile = f;
+    }
+    auOpened = true;
+    auOk = true;
+    Serial.printf("UPLOAD: inizio %s (%s)\n", auName.c_str(),
+                  auIsSid ? "SID" : "PRG");
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!auActive || !auOk) return;
+    if (auSize + up.currentSize > AU_MAX_SIZE) {
+      auOk = false;
+      auErr = "file troppo grande (max 65535 byte)";
+      return;
+    }
+    size_t wr;
+    {
+      SdGuard sdg;
+      wr = auFile.write(up.buf, up.currentSize);
+    }
+    if (wr != up.currentSize) {
+      auOk = false;
+      auErr = "scrittura SD fallita";
+      return;
+    }
+    auSize += wr;
+    yield();
+  } else if (up.status == UPLOAD_FILE_END) {
+    {
+      SdGuard sdg;
+      if (auFile) auFile.close();
+      if (auActive && auOk) {
+        if (auSize < 3) {
+          auOk = false;
+          auErr = "file troppo corto";
+        } else if (auIsSid) {
+          String why;
+          String path = "/upload/" + auName;
+          if (!auCheckSid(path, why)) {
+            auOk = false;
+            auErr = why;
+          }
+        }
+      }
+      if (auActive && !auOk && auOpened && auName.length() > 0) {
+        SD.remove("/upload/" + auName);
+      }
+    }
+    auOpened = false;
+    if (auActive && auOk) {
+      portENTER_CRITICAL(&autoMux);
+      strncpy(autoName, auName.c_str(), sizeof(autoName) - 1);
+      autoName[sizeof(autoName) - 1] = 0;
+      autoIsSid = auIsSid;
+      autoSize = auSize;
+      autoPending = true;
+      autoNotify = true;
+      portEXIT_CRITICAL(&autoMux);
+      Serial.printf("UPLOAD: /upload/%s, %u byte -> autolaunch %s\n",
+                    auName.c_str(), (unsigned)auSize,
+                    auIsSid ? "SID" : "PRG");
+    } else {
+      String msg = auErr.length() ? auErr : String("upload fallito");
+      Serial.printf("UPLOAD: errore: %s\n", msg.c_str());
+    }
+    auActive = false;
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    {
+      SdGuard sdg;
+      if (auFile) auFile.close();
+      if (auActive && auOpened && auName.length() > 0) {
+        SD.remove("/upload/" + auName);
+      }
+    }
+    auOpened = false;
+    auActive = false;
+    auOk = false;
+    Serial.println("UPLOAD: abortito dal client");
+  }
+}
+
+static void auServerTask(void *pvParameters) {
+  for (;;) {
+    auServer.handleClient();
+    vTaskDelay(1);                       // lascia respirare le task WiFi/core 0
+  }
+}
+
+static void auUploadDone() {
+  if (auOk) {
+    auServer.send(200, "text/plain",
+                  "OK: /upload/" + auName + " caricato, avvio sul C64\r\n");
+  } else {
+    String msg = auErr.length() ? auErr : String("nessun file ricevuto");
+    auServer.send(400, "text/plain", "ERRORE: " + msg + "\r\n");
+  }
+  // azzera lo stato per la prossima richiesta (a fine upload auActive e' false)
+  auOk = false;
+  auSize = 0;
+  auName = "";
+  auErr = "";
+}
+
 // *************************************************
 //  SETUP
 // *************************************************
 void setup() {
- 
-  
+  sdMutex = xSemaphoreCreateRecursiveMutex();
+
   // define inputs
   pinMode(sdata, INPUT);
   // GPIO34/35/36 sono input-only: non hanno pull-up/pull-down interni.
@@ -2051,9 +2436,27 @@ void setup() {
     
   }
 
-  SD.remove("/directory.txt");          // pulizia del vecchio file temporaneo
+  {
+    SdGuard sdg;
+    SD.remove("/directory.txt");        // pulizia del vecchio file temporaneo
+    SD.mkdir("/upload");                // cartella per i file caricati dal PC
+  }
   currentDir = parentDir = "/";
   buildDirectoryList();
+
+  // Server HTTP per upload PRG/SID dal PC (solo se il WiFi e' attivo).
+  // Gira in un task FreeRTOS sul core 0: il core 1 resta libero di servire
+  // il bus C64 anche durante il trasferimento.
+  if (WiFi.status() == WL_CONNECTED) {
+    auServer.on("/", HTTP_GET, auHandleRoot);
+    auServer.on("/upload", HTTP_POST, auUploadDone, auUploadHandler);
+    auServer.begin();
+    auStarted = true;
+    xTaskCreatePinnedToCore(auServerTask, "uploadSrv", 8192, NULL, 1, NULL, 0);
+    Serial.print("UPLOAD: http://");
+    Serial.print(WiFi.localIP());
+    Serial.println("/");
+  }
   // NON alzare EXROM qui: la EPROM deve restare mappata finche' il loader
   // del bootstrap non ha copiato se' stesso a $C000 e non manda il comando
   // 112 (case 112 -> exromRelease). Il vecchio delay(1500)+CLED LOW era una
@@ -2359,6 +2762,7 @@ static const char helpTextSam[] =
   " PRESS A KEY TO RETURN TO MENU\r";
 
 void buildKoalaList() {
+  SdGuard sdg;
   // Se la directory e' gia' stata scandita da buildDirectoryList(), la lista
   // e' pronta: evitiamo una seconda lettura della SD (causava 10-20 s di
   // attesa prima della prima immagine dello slideshow).
@@ -2427,6 +2831,7 @@ void sendZeroBlock() {
 // Manda al C64 un PRG della SD (blocco: 2 byte lunghezza, 2 di indirizzo, dati).
 // Usa il percorso cosi' com'e': nessun cambio di directory.
 static void sendPrgFile(const String &path) {
+  SdGuard sdg;
   File f = SD.open(path);
   if (!f) {
     Serial.printf("PRG: '%s' non trovato, heap %u\n", path.c_str(), (unsigned)ESP.getFreeHeap());
@@ -2777,6 +3182,218 @@ static int samReadByte() {
 }
 
 // ******************************************************************************
+// Televideo RAI via gateway LAN sul PC (televideo_server.py)
+//
+// Comando C64 120 (allineato a esp32Televideo dedicato):
+//   C64 -> ESP32 : cmd 120, page_lo, page_hi, subIdx (indice 0-based)
+//   ESP32 -> C64 : blocco di 2020 byte a $A000:
+//                  1000 screen codes + 1000 color RAM + 1 byte bg ($A7D0)
+//                  4 byte TOD CIA2 + 9 byte data ASCII ($A7D1-$A7DD)
+//                  1 byte subIdx + 1 byte subCount + 1 byte flags ($A7DE-$A7E0)
+//                  3 byte di riempimento
+//
+// L'ESP32 scarica dal PC il formato TTX1 esteso (gia' decodificato/ripulito):
+//   header 12 byte "TTX1", pagina, sub API, 40, 25, flags (bit7=tail),
+//   lenRegione; nome regione; 1000 ASCII; 1000 fg; 1000 bg (codici C64);
+//   poi 4 TOD + 9 data + subIdx + subCount + clockFlags (16 byte).
+// ******************************************************************************
+static uint8_t tvBg[1000];
+static uint8_t tvTod[4] = {0, 0, 0, 0};
+static char tvDate[9] = {' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '};
+static uint8_t tvSubIdx = 0;
+static uint8_t tvSubCount = 1;
+static uint8_t tvClockFlags = 0;
+
+static bool tvReadExact(WiFiClient *stream, uint8_t *buf, size_t len) {
+  size_t got = 0;
+  uint32_t t0 = millis();
+  while (got < len) {
+    int avail = stream->available();
+    if (avail > 0) {
+      size_t want = len - got;
+      if ((size_t)avail < want) want = (size_t)avail;
+      int n = stream->read(buf + got, want);
+      if (n > 0) {
+        got += (size_t)n;
+        t0 = millis();
+        continue;
+      }
+    }
+    if (!stream->connected() && stream->available() == 0) break;
+    if (millis() - t0 > 5000) break;
+    delay(1);
+  }
+  return got == len;
+}
+
+static bool tvIsBrightBg(uint8_t bg) {
+  // Codici colore C64: 1 bianco, 3 ciano, 5 verde, 7 giallo
+  return bg == 1 || bg == 3 || bg == 5 || bg == 7;
+}
+
+static uint8_t tvBuildTemplate() {
+  uint16_t counts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (unsigned int i = 0; i < 1000; i++) counts[tvBg[i] & 7]++;
+  uint8_t gbg = 0;
+  for (uint8_t c = 1; c < 8; c++) {
+    if (counts[c] > counts[gbg]) gbg = c;
+  }
+
+  for (unsigned int i = 0; i < 1000; i++) {
+    uint8_t ch = menuScreen[i];       // ASCII dal TTX1
+    uint8_t fg = menuColors[i] & 7;   // codice colore C64
+    uint8_t bg = tvBg[i] & 7;
+    uint8_t code = Ascii_to_screenCode_case((char)ch);
+    uint8_t screenCode = code;
+    uint8_t color = fg;
+
+    if (ch == ' ') {
+      if (bg == gbg) {
+        screenCode = 32;
+        color = 0;
+      } else {
+        screenCode = 160;             // reverse space = cella piena del colore bg
+        color = bg;
+      }
+    } else if (bg == gbg) {
+      screenCode = code;
+      color = fg;
+    } else if (fg == gbg) {
+      screenCode = code + 128;        // reverse: carattere nel colore di sfondo
+      color = bg;
+    } else if (tvIsBrightBg(bg)) {
+      screenCode = code + 128;
+      color = bg;
+    } else {
+      screenCode = code;
+      color = fg;
+    }
+    menuScreen[i] = screenCode;
+    menuColors[i] = color;
+  }
+  return gbg;
+}
+
+static bool tvFetchPage(uint16_t pageNo, uint8_t subIdxReq) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("TV: WiFi non connesso");
+    return false;
+  }
+  String url = String("http://") + televideoHost + ":" + String(televideoPort) +
+               "/televideo/nazionale/" + String(pageNo) +
+               "/idx/" + String((unsigned)subIdxReq) + "?format=ttx1";
+  Serial.printf("TV: GET %s\n", url.c_str());
+  HTTPClient http;
+  http.setTimeout(15000);
+  if (!http.begin(url)) {
+    Serial.println("TV: begin() fallito");
+    return false;
+  }
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    Serial.printf("TV: HTTP %d\n", code);
+    http.end();
+    return false;
+  }
+  WiFiClient *stream = http.getStreamPtr();
+  if (!stream) {
+    Serial.println("TV: stream nullo");
+    http.end();
+    return false;
+  }
+  uint8_t hdr[12];
+  if (!tvReadExact(stream, hdr, 12) || memcmp(hdr, "TTX1", 4) != 0 ||
+      hdr[8] != 40 || hdr[9] != 25) {
+    Serial.println("TV: header TTX1 non valido");
+    http.end();
+    return false;
+  }
+  uint16_t gotPage = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
+  uint16_t gotSub = (uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8);
+  bool extended = (hdr[10] & 0x80) != 0;
+  uint8_t rlen = hdr[11];
+  uint8_t discard[64];
+  while (rlen > 0) {
+    size_t chunk = (rlen > sizeof(discard)) ? sizeof(discard) : rlen;
+    if (!tvReadExact(stream, discard, chunk)) {
+      Serial.println("TV: regione troncata");
+      http.end();
+      return false;
+    }
+    rlen -= (uint8_t)chunk;
+  }
+  bool ok = tvReadExact(stream, menuScreen, 1000) &&
+            tvReadExact(stream, menuColors, 1000) &&
+            tvReadExact(stream, tvBg, 1000);
+  // default: compatibilita' con server vecchi (senza coda orario/subpage)
+  memset(tvTod, 0, sizeof(tvTod));
+  memset(tvDate, ' ', sizeof(tvDate));
+  tvSubIdx = 0;
+  tvSubCount = 1;
+  tvClockFlags = 0;
+  if (ok && extended) {
+    uint8_t meta[16];
+    if (tvReadExact(stream, meta, sizeof(meta))) {
+      memcpy(tvTod, meta, 4);
+      memcpy(tvDate, meta + 4, 9);
+      tvSubIdx = meta[13];
+      tvSubCount = meta[14] ? meta[14] : 1;
+      tvClockFlags = meta[15];
+    } else {
+      Serial.println("TV: coda orario/sottopagine troncata");
+      ok = false;
+    }
+  }
+  http.end();
+  if (!ok) {
+    Serial.println("TV: payload incompleto");
+    return false;
+  }
+  Serial.printf("TV: pagina %u/%u (api %u, %u/%u) ricevuta dal PC, clock flags %02X\n",
+                gotPage, gotSub, (unsigned)gotSub, (unsigned)tvSubIdx + 1,
+                (unsigned)tvSubCount, tvClockFlags);
+  return true;
+}
+
+static void tvBuildErrorScreen(const char *line1, const char *line2) {
+  menuUpperCharset = false;
+  menuClearScreen();
+  drawFrame();
+  menuCenter(2, "RAI TELEVIDEO", 7);
+  menuCenter(6, line1, 1);
+  if (line2) menuCenter(7, line2, 3);
+  menuCenter(10, "CHECK WIFI AND PC SERVER", 3);
+  menuCenter(20, "PRESS A KEY TO RETRY", 15);
+}
+
+static void tvSendTemplate(uint8_t bgColor, bool haveMeta) {
+  const unsigned int len = 2020;
+  sendByte((byte)len);
+  sendByte((byte)(len >> 8));
+  sendByte(0x00);
+  sendByte(0xA0);
+  for (unsigned int i = 0; i < 1000; i++) sendByte(menuScreen[i]);
+  for (unsigned int i = 0; i < 1000; i++) sendByte(menuColors[i]);
+  sendByte(bgColor);
+  if (haveMeta) {
+    for (int i = 0; i < 4; i++) sendByte(tvTod[i]);
+    for (int i = 0; i < 9; i++) sendByte((byte)tvDate[i]);
+    sendByte(tvSubIdx);
+    sendByte(tvSubCount);
+    sendByte(tvClockFlags);
+  } else {
+    for (int i = 0; i < 4; i++) sendByte(0);
+    for (int i = 0; i < 9; i++) sendByte(' ');
+    sendByte(0);
+    sendByte(1);
+    sendByte(0);
+  }
+  sendByte(0);
+  sendByte(0);
+  sendByte(0);
+}
+
+// ******************************************************************************
 // Main loop
 // ******************************************************************************
 void loop() {
@@ -2785,6 +3402,7 @@ void loop() {
     pollResetButton();
 
     if (dataFromC64){
+    lastC64Activity = millis();
     // Cattura SUBITO il comando: ch e' volatile e l'ISR lo riscrive ad ogni
     // byte, quindi va copiato prima di ogni chiamata lenta (printf). Prima il
     // "pronto" era outByte(0xFF) all'inizio del giro: riasseriva D7 alto dopo
@@ -2845,10 +3463,43 @@ void loop() {
 
   IS_SID_FILE = false;
   IS_KOALA_FILE = false;
+  bool hadAuto = false;
+  char autoBuf[64];
+  bool autoSid = false;
+  size_t autoSz = 0;
+  portENTER_CRITICAL(&autoMux);
+  if (autoPending) {
+    hadAuto = true;
+    autoPending = false;
+    autoNotify = false;
+    strncpy(autoBuf, autoName, sizeof(autoBuf) - 1);
+    autoBuf[sizeof(autoBuf) - 1] = 0;
+    autoSid = autoIsSid;
+    autoSz = autoSize;
+  }
+  portEXIT_CRITICAL(&autoMux);
+  if (hadAuto) {
+    // Autolaunch: il C64 ha mandato il comando 51 con nome vuoto. Il file da
+    // caricare e' quello appena arrivato dal PC in /upload/.
+    strncpy(inbuffer, autoBuf, sizeof(inbuffer) - 1);
+    inbuffer[sizeof(inbuffer) - 1] = 0;
+    IS_SID_FILE = autoSid;
+    IS_KOALA_FILE = false;
+    currentDir = "/upload";
+    parentDir = "/";
+    buildDirectoryList();                  // aggiorna anche sidList/koalaList
+    Serial.printf("AUTO: lancio /upload/%s (%s), %u byte\n", inbuffer,
+                  IS_SID_FILE ? "SID" : "PRG", (unsigned)autoSz);
+  } else {
   // Il nome del menu dice anche quale variante e': cosi' il comando 113 perso
   // (scritto subito prima del 51) non lascia il firmware in variante sbagliata.
-  if (strstr(inbuffer, "espsamauto") != NULL) samVariant = true;
-  else if (strstr(inbuffer, "espnewsauto") != NULL) samVariant = false;
+  if (strstr(inbuffer, "espsamauto") != NULL) {
+    samVariant = true;
+    currentDir = parentDir = "/";      // il bootstrap carica il menu dalla root
+  } else if (strstr(inbuffer, "espnewsauto") != NULL) {
+    samVariant = false;
+    currentDir = parentDir = "/";
+  }
   int len = strlen(inbuffer);
   if (len >= 4 && inbuffer[0] != '/') {
     String suffix = String(inbuffer + (len - 4));
@@ -2871,6 +3522,7 @@ void loop() {
     enterParentDirectory();
   } else if (inbuffer[0] == '/') {
     enterDirectory(makePath(currentDir, inbuffer));
+  }
   }
   
      break;}
@@ -2956,6 +3608,8 @@ void loop() {
       case 53:{          // 53 = file from ESP32 to c64
       sidFile:
       sendFile:
+      {
+      SdGuard sdg;                       // protegge la SD durante la lettura
       bootPending = false;
       if (strcmp(inbuffer, "/..") == 0) {
         enterParentDirectory();
@@ -3150,6 +3804,7 @@ void loop() {
     Serial.println(fileName);}
   
 	  }
+      }
       break;}
 
    //========================================================
@@ -3175,6 +3830,45 @@ void loop() {
    //========================================================
     case 68:
     case 69: {          // 68 = next SID, 69 = previous SID
+      // Se durante la riproduzione di un SID il PC ne carica un altro, il
+      // C64 manda 68/69 dal suo loop SID (autoFlag): qui serviamo il file
+      // appena caricato in /upload/ al posto del next/prev.
+      {
+        bool doAutoSid = false;
+        bool stopForPrg = false;
+        char autoBuf[64];
+        portENTER_CRITICAL(&autoMux);
+        if (autoPending) {
+          if (autoIsSid) {
+            strncpy(autoBuf, autoName, sizeof(autoBuf) - 1);
+            autoBuf[sizeof(autoBuf) - 1] = 0;
+            autoPending = false;
+            autoNotify = false;
+            doAutoSid = true;
+          } else {
+            // E' un PRG: ferma il SID e torna al menu; l'NMI lo lancia dopo.
+            autoNotify = true;
+            stopForPrg = true;
+          }
+        }
+        portEXIT_CRITICAL(&autoMux);
+        if (stopForPrg) {
+          Serial.println("AUTO: PRG caricato durante SID, fermo il SID");
+          sendZeroBlock();
+          break;
+        }
+        if (doAutoSid) {
+          currentDir = "/upload";
+          parentDir = "/";
+          buildDirectoryList();
+          strncpy(inbuffer, autoBuf, sizeof(inbuffer) - 1);
+          inbuffer[sizeof(inbuffer) - 1] = 0;
+          IS_SID_FILE = true;
+          IS_KOALA_FILE = false;
+          Serial.printf("AUTO: cambio SID /upload/%s\n", inbuffer);
+          goto sidFile;
+        }
+      }
       if (sidList.empty()) {
         sendZeroBlock();
         break;
@@ -3356,6 +4050,32 @@ void loop() {
         break;}
 
     //========================================================
+      case 120:{        // 120 = Televideo: pagina dal gateway LAN sul PC
+        int lo = samReadByte();
+        int hi = (lo < 0) ? -1 : samReadByte();
+        int subIn = (hi < 0) ? -1 : samReadByte();
+        uint8_t bg = 0;
+        bool haveMeta = false;
+        if (lo < 0 || hi < 0) {
+          Serial.println("TV: parametri pagina mancanti");
+          tvBuildErrorScreen("ERRORE COMANDO", "PARAMETRI MANCANTI");
+        } else {
+          uint16_t pageNo = (uint16_t)lo | ((uint16_t)hi << 8);
+          uint8_t subReq = (subIn >= 0) ? (uint8_t)subIn : 0;
+          Serial.printf("TV: richiesta pagina %u sub %u\n", pageNo,
+                        (unsigned)subReq);
+          if (tvFetchPage(pageNo, subReq)) {
+            bg = tvBuildTemplate();
+            haveMeta = true;
+          } else {
+            tvBuildErrorScreen("PAGINA NON DISPONIBILE", "CONTROLLA SERVER PC");
+            bg = 0;
+          }
+        }
+        tvSendTemplate(bg, haveMeta);
+        break;}
+
+    //========================================================
       case 112:{        // 112 = bootstrap: EXROM alto (EPROM $8000 off)
         samVariant = false;   // nuovo avvio: niente variante SAM "ereditata"
         exromRelease("comando 112");
@@ -3374,6 +4094,20 @@ void loop() {
       // SOLO quando il loop e' fermo, cosi' D7 resta basso durante l'elaborazione
       // del comando e il parametro arriva solo quando il firmware e' pronto.
       outByte(0xFF);
+      // Notifica autolaunch: aspetta ~150 ms di quiete sul bus C64 (cosi' il
+      // C64 non e' a meta' di un comando) poi manda un NMI che imposta
+      // autoFlag nel menu (rxState=0).
+      if (autoNotify && autoPending &&
+          (uint32_t)(millis() - lastC64Activity) > 150) {
+        bool doNotify = false;
+        portENTER_CRITICAL(&autoMux);
+        if (autoNotify && autoPending) {
+          autoNotify = false;
+          doNotify = true;
+        }
+        portEXIT_CRITICAL(&autoMux);
+        if (doNotify) triggerNMI();
+      }
     }
 
     // Il 112 vero e' seguito quasi subito dal 51 (nome del PRG) e dal 53

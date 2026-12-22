@@ -79,7 +79,10 @@ Inspired by Bart Venneker's and Theo van den Beld's *chat64 cart*
   `PRESS 1 OR 2` (`ESP32 WAITING FOR PRG OR SID / OVER LOCAL NETWORK`) a
   PRG or relocated SID sent from the PC is loaded and started without
   loading the full menu. The bootstrap has its own small SID player.
-- **Televideo RAI** via PC gateway (command 120, `televideo.prg`).
+- **Televideo RAI** via PC gateway (`tools/televideo_server.py`, command 120,
+  `televideo.prg`): 12-page menu, subpage navigation (`n/m`), big 16x16
+  titles, date/time on the C64 (from the PC clock), same OCR/clean layout as
+  the dedicated `esp32Televideo` firmware.
 - **Koala**: single picture display and **slideshow** (F1/F7, SPACE exits).
 - **NEWS**: scrolling text with several selectable RSS/JSON sources
   (ANSA, Rai News, Repubblica, Il Sole 24 Ore, Google News, NewsAPI,
@@ -477,6 +480,22 @@ gateway maps the 0-based index to the RAI API subpage value (holes included).
 2. set `televideoHost` / `televideoPort` in `secrets.h`;
 3. build the C64 PRG: `acme televideo.asm` -> `televideo.prg` (mock build for
    VICE: `acme -DMOCK=1 televideo.asm` -> `televideo_mock.prg`).
+
+Gateway and PC tools versioned in this repository:
+
+| File | Purpose |
+|---|---|
+| `tools/televideo_server.py` | HTTP gateway (TTX1 extended, `/idx/<n>` subpage index, time/date tail) |
+| `tools/televideo_server.sh` | launcher (optional port, default 8080) |
+| `tools/teletext_ocr.py` | PNG -> 40x25 OCR and `clean_page` |
+| `tools/teletext_font.py` | OCR glyph templates |
+| `tools/televideo_tty.py` | optional curses viewer/API client |
+| `tools/requirements-televideo.txt` | Python dependencies (`Pillow`, `requests`) |
+
+The C64 PRG keys: Up/Down previous/next page, Left/Right (or F3/F5, `.`/`,`)
+previous/next subpage, digits+Return numeric page, Delete, R reload,
+F1 menu, Q exit/reset, Space not used here. Page layout: row 0 `PAGINA nnn
+n/m` + date/time, rows 1-2 big title, row 3 separator, rows 4-22 text.
 
 There is also a separate experimental sketch in `esp32Televideo/`
 (`tv_core.cpp`, assets generator, own `secrets.example.h`); it is not part of

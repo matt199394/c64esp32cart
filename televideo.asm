@@ -1,3 +1,6 @@
+; SPDX-FileCopyrightText: 2026 Matteo <65487240+matt199394@users.noreply.github.com>
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
 ; ============================================================================
 ;  televideo.asm - client C64 per Televideo RAI via cartuccia c64esp32cart
 ; ----------------------------------------------------------------------------
@@ -6,11 +9,16 @@
 ;  - visualizzazione pagina ricevuta dall'ESP32 (screen+colori a $A000);
 ;  - navigazione con cursori / tasti numerici.
 ;
-;  Protocollo con l'ESP32 (nuovo comando 120):
+;  Protocollo con l'ESP32 (comando 120):
 ;    C64 -> ESP32 : 120, page_lo, page_hi (flow control D7 su $DF00)
-;    ESP32 -> C64 : blocco 2001 byte a $A000 =
-;                   1000 screen codes + 1000 color RAM + 1 byte bg ($A7D0)
-;  L'ESP32 scarica la pagina dal gateway Python sul PC (formato TTX1).
+;    ESP32 -> C64 : blocco a $A000 =
+;                   1000 screen codes ($A000) + 1000 color RAM ($A3E8)
+;                   + 1 byte bg ($A7D0)
+;                   + 4 byte TOD CIA2 ($A7D1-$A7D4, 12h BCD+PM, min, sec, 0)
+;                   + 9 byte data ASCII ($A7D5-$A7DD, es. "Ve 18 dic")
+;                   (accettati anche blocchi vecchi da 2001/2005 byte)
+;  Con il firmware dedicato esp32Televideo l'ESP32 scarica il PNG da RAI,
+;  fa l'OCR e invia il blocco; il C64 mostra titolo, data/ora e testo.
 ;
 ;  Build reale (per ESP32):
 ;       acme televideo.asm              -> televideo.prg
@@ -173,6 +181,9 @@ menu_enter
         stx cur_idx
         lda #0
         sta input_len
+        sta cur_sub
+        lda #1
+        sta sub_count
         jsr tv_request_page
         jmp page_keys
 
@@ -192,20 +203,40 @@ page_keys
 
 .not_digit
         cmp #17                 ; CRSR giu'
-        beq page_next
-        cmp #29                 ; CRSR destra
-        beq page_next
-        cmp #145                ; CRSR su
-        beq page_prev
-        cmp #157                ; CRSR sinistra
-        beq page_prev
+        bne .nd1
+        jmp page_next
+.nd1    cmp #29                 ; CRSR destra = sottopagina successiva
+        bne .nd2
+        jmp sub_next
+.nd2    cmp #134                ; F3 = sottopagina successiva
+        bne .nd3
+        jmp sub_next
+.nd3    cmp #46                 ; '.' = sottopagina successiva
+        bne .nd4
+        jmp sub_next
+.nd4    cmp #145                ; CRSR su
+        bne .nd5
+        jmp page_prev
+.nd5    cmp #157                ; CRSR sinistra = sottopagina precedente
+        bne .nd6
+        jmp sub_prev
+.nd6    cmp #135                ; F5 = sottopagina precedente
+        bne .nd7
+        jmp sub_prev
+.nd7    cmp #44                 ; ',' = sottopagina precedente
+        bne .nd8
+        jmp sub_prev
+.nd8
         cmp #133                ; F1 = menu
-        beq to_menu
-        cmp #82                 ; R = ricarica
-        beq page_reload
-        cmp #114                ; r
-        beq page_reload
-        cmp #81                 ; Q
+        bne .nd9
+        jmp to_menu
+.nd9    cmp #82                 ; R = ricarica
+        bne .nd10
+        jmp page_reload
+.nd10   cmp #114                ; r
+        bne .nd11
+        jmp page_reload
+.nd11   cmp #81                 ; Q
         bne .pg_notq
         jmp quit_program
 .pg_notq
@@ -214,9 +245,13 @@ page_keys
         jmp quit_program
 .pg_notq2
         cmp #20                 ; DELETE
-        beq input_delete
+        bne .pg_notdel
+        jmp input_delete
+.pg_notdel
         cmp #13                 ; INVIO
-        beq input_enter
+        bne .pg_noenter
+        jmp input_enter
+.pg_noenter
         jmp page_keys
 
 .digit
@@ -224,10 +259,50 @@ page_keys
 
 page_next
         jsr page_step_next
+        lda #0
+        sta cur_sub
+        lda #1
+        sta sub_count
         jmp page_request
 
 page_prev
         jsr page_step_prev
+        lda #0
+        sta cur_sub
+        lda #1
+        sta sub_count
+        jmp page_request
+
+sub_next
+        lda sub_count
+        cmp #2
+        bcs sub_next_ok
+        jmp page_keys
+sub_next_ok
+        inc cur_sub
+        lda cur_sub
+        cmp sub_count
+        bcc sub_next_go
+        lda #0
+        sta cur_sub
+sub_next_go
+        jmp page_request
+
+sub_prev
+        lda sub_count
+        cmp #2
+        bcs sub_prev_ok
+        jmp page_keys
+sub_prev_ok
+        lda cur_sub
+        bne sub_prev_dec
+        lda sub_count
+        sec
+        sbc #1
+        sta cur_sub
+        jmp page_request
+sub_prev_dec
+        dec cur_sub
         jmp page_request
 
 page_reload
@@ -353,6 +428,9 @@ input_enter
         sta cur_page+1
         lda #0
         sta input_len
+        sta cur_sub
+        lda #1
+        sta sub_count
         jsr find_page_index
         jmp page_request
 .invalid
@@ -498,6 +576,30 @@ find_prev_list_page
 !zone tv_request_page
 tv_request_page
         jsr show_loading
+        ; mock: sottopagine come sulla RAI (100 -> 11, 102 -> 3)
+        lda #1
+        sta sub_count
+        lda cur_page
+        bne .sub_chk
+        lda cur_page+1
+.sub_chk
+        cmp #100
+        bne .chk102
+        lda #11
+        sta sub_count
+        jmp .sub_ok
+.chk102 lda cur_page
+        cmp #102
+        bne .sub_ok
+        lda #3
+        sta sub_count
+.sub_ok
+        lda cur_sub
+        cmp sub_count
+        bcc .sub_idx_ok
+        lda #0
+        sta cur_sub
+.sub_idx_ok
         jsr find_page_index
         lda cur_idx
         cmp #255
@@ -525,12 +627,50 @@ tv_request_page
         sta ptr2+1
         jsr copy1000
         jsr set_text_vic
+        jsr mock_set_clock
         jsr draw_big_title
+        jsr draw_date
+        jsr update_clock
         jsr draw_page_overlay
         rts
 .notfound
         jsr show_local_error
         rts
+
+; In MOCK (VICE) simula un orario fisso per data/ora e TOD CIA2.
+mock_set_clock
+        ldx #0
+.dloop
+        lda mock_date_str,x
+        jsr conv_char_to_screen
+        sta date_buf,x
+        inx
+        cpx #9
+        bne .dloop
+        lda #1
+        sta date_valid
+        lda $dd0e
+        ora #$80                ; TOD 50 Hz
+        sta $dd0e
+        lda $dd0f
+        and #$7f
+        sta $dd0f
+        lda #$91                ; 11:08:59 PM -> 23:08:59
+        sta $dd0b
+        lda #$08
+        sta $dd0a
+        lda #$59
+        sta $dd09
+        lda #0
+        sta $dd08
+        lda #1
+        sta clock_valid
+        lda #$ff
+        sta clock_hm
+        sta clock_hm+1
+        sta clock_sec_last
+        rts
+mock_date_str !text "Ve 18 dic",0
 } else {
 !zone tv_request_page
 tv_request_page
@@ -550,6 +690,10 @@ tv_request_page
         bcs .fail
         lda cur_page+1
         sta $de00
+        jsr wait_ready
+        bcs .fail
+        lda cur_sub
+        sta $de00
         jsr wait_rx_long
         lda RXFULL
         beq .fail
@@ -567,6 +711,8 @@ tv_request_page
         cmp #$d5                ; 2005: +4 byte ora per CIA2 TOD
         beq .len_ok
         cmp #$de                ; 2014: +9 byte data "Ve 18 dic"
+        beq .len_ok
+        cmp #$e4                ; 2020: +sub,count,flags (sottopagine)
         bne .fail
 .len_ok
         jsr show_tv_template
@@ -600,21 +746,51 @@ show_tv_template
         lda $a7d0
         sta $d021
         lda SIZE
+        cmp #$e4
+        beq .newfmt
+        ; --- formati vecchi: niente sottopagine ---
+        lda #0
+        sta cur_sub
+        lda #1
+        sta sub_count
+        lda SIZE
         cmp #$d1
         bne .not_d1
         lda #0
         sta date_valid
         sta clock_valid
-        jmp .no_tod
+        jmp .draw
 .not_d1
         cmp #$d5
         beq .tod_only
         cmp #$de
-        bne .no_tod
+        bne .draw
         jsr copy_date
 .tod_only
         jsr set_cia_tod
-.no_tod
+        jmp .draw
+.newfmt
+        lda $a7de               ; indice sottopagina corrente (0..count-1)
+        sta cur_sub
+        lda $a7df               ; numero sottopagine della pagina
+        bne .have_count
+        lda #1
+.have_count
+        sta sub_count
+        lda #0
+        sta date_valid
+        sta clock_valid
+        lda $a7e0               ; flags: bit0=ora, bit1=data
+        pha
+        and #$01
+        beq .new_noclock
+        jsr set_cia_tod
+.new_noclock
+        pla
+        and #$02
+        beq .draw
+        jsr copy_date
+.draw
         jsr set_text_vic
         jsr draw_page_overlay
         jsr draw_big_title
@@ -1298,7 +1474,50 @@ draw_page_overlay
         jsr put_bar_bytes
 
         +put_str 15,24,str_status_tail,14,1
+        jsr draw_sub_indicator
         rts
+
+; Indicatore sottopagina in riga 0 (es. "1/3"), dopo "PAGINA nnn".
+; Compare solo se la pagina ha piu' di una sottopagina.
+!zone draw_sub_indicator
+draw_sub_indicator
+        lda sub_count
+        cmp #2
+        bcs .show
+        rts
+.show
+        lda #<sub_str
+        sta $f9
+        lda #>sub_str
+        sta $fa
+        lda cur_sub
+        clc
+        adc #1
+        jsr format_u8_trim       ; X = lunghezza, sub_str = "n" + NUL
+        lda #'/'
+        sta sub_str,x
+        inx
+        stx tmp_col
+        lda #<sub_str
+        clc
+        adc tmp_col
+        sta $f9
+        lda #>sub_str
+        adc #0
+        sta $fa
+        lda sub_count
+        jsr format_u8_trim       ; appende "m" + NUL
+        lda #<sub_str
+        sta $f9
+        lda #>sub_str
+        sta $fa
+        lda #1                  ; bianco
+        sta text_color
+        lda #0
+        sta text_rev
+        ldx #12                 ; colonna 12, riga 0
+        ldy #0
+        jmp put_text
 
 show_loading
         lda #160
@@ -1633,6 +1852,43 @@ format_page
         sta page_digits+3
         rts
 
+; A = valore (0..99) -> stringa decimale senza zero iniziale in ($f9),
+; terminata da NUL; ritorna X = lunghezza (1 o 2).
+!zone format_u8_trim
+format_u8_trim
+        sta tmp_rem
+        ldy #0
+        ldx #0
+        lda #0
+        sta tmp_digit
+.ten
+        lda tmp_rem
+        cmp #10
+        bcc .under10
+        sec
+        sbc #10
+        sta tmp_rem
+        inc tmp_digit
+        jmp .ten
+.under10
+        lda tmp_digit
+        beq .units
+        clc
+        adc #48
+        sta ($f9),y
+        iny
+        inx
+.units
+        lda tmp_rem
+        clc
+        adc #48
+        sta ($f9),y
+        iny
+        inx
+        lda #0
+        sta ($f9),y
+        rts
+
 ; A = valore (0..99), $f9/$fa = destinazione (3 byte)
 !zone format_u8
 format_u8
@@ -1849,9 +2105,9 @@ ml11    !text "401  ALMANACCO",0
 str_title          !text "RAI TELEVIDEO",0
 str_subtitle       !text "TELEVIDEO RAI VIA ESP32",0
 str_menu_help1     !text "SU/GIU: SELEZIONA   INVIO: APRI",0
-str_menu_help2     !text "PAGINE TELEVIDEO DAL PC",0
+str_menu_help2     !text "PAGINE TELEVIDEO DIRETTE DA RAI",0
 str_menu_help3     !text "Q: ESCI",0
-str_page_help      !text "SU/GIU=PAG  F1=MENU  R=RELOAD  Q=ESCI",0
+str_page_help      !text "SU/GIU=PAG SX/DX=SOTTOPAG F1=MENU Q=ESC",0
 str_status_pag     !text "PAG",0
 str_status_lb      !text "[",0
 str_status_slash   !text "/",0
@@ -1876,6 +2132,9 @@ wait_wrap   !byte 0
 
 cur_page    !word 0
 new_page    !word 0
+cur_sub     !byte 0
+sub_count   !byte 1
+sub_str     !fill 8,0
 cur_idx     !byte 0
 menu_idx    !byte 0
 new_list_idx !byte 0

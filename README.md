@@ -462,7 +462,14 @@ A dedicated C64 PRG (`televideo.prg`) and ESP32 command **120** display RAI
 Televideo pages. The ESP32 does not decode the RAI stream itself: it asks a
 small HTTP gateway on the PC (same LAN), which returns the already decoded
 TTX1 page; the ESP32 converts it to screen codes + colour RAM and sends a
-2001-byte block to `$A000`.
+2020-byte block to `$A000`.
+
+The PC path is aligned with the dedicated `esp32Televideo` firmware: same
+`clean_page` layout (page header, rows 1-2 free for the big title, separator
+row 3, text from row 4), big 16x16 title drawn by the C64 PRG, date/time from
+the PC clock in the C64 CIA2 TOD (`PAGINA nnn` + `n/m` subpage indicator).
+Subpages are selected with Left/Right arrows (or F3/F5 / `.` `,`) and the
+gateway maps the 0-based index to the RAI API subpage value (holes included).
 
 1. On the PC: `python3 televideo_server.py --port 8080` (see
    [`TELEVIDEO.md`](TELEVIDEO.md) for the script path and firewall notes);

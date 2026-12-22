@@ -3184,17 +3184,25 @@ static int samReadByte() {
 // ******************************************************************************
 // Televideo RAI via gateway LAN sul PC (televideo_server.py)
 //
-// Comando C64 120:
-//   C64 -> ESP32 : cmd 120, page_lo, page_hi (due byte con flow control D7)
-//   ESP32 -> C64 : blocco di 2001 byte a $A000:
-//                  1000 screen codes + 1000 color RAM + 1 byte colore sfondo
-//                  (il byte extra a $A7D0 e' il colore di sfondo globale $D021)
+// Comando C64 120 (allineato a esp32Televideo dedicato):
+//   C64 -> ESP32 : cmd 120, page_lo, page_hi, subIdx (indice 0-based)
+//   ESP32 -> C64 : blocco di 2020 byte a $A000:
+//                  1000 screen codes + 1000 color RAM + 1 byte bg ($A7D0)
+//                  4 byte TOD CIA2 + 9 byte data ASCII ($A7D1-$A7DD)
+//                  1 byte subIdx + 1 byte subCount + 1 byte flags ($A7DE-$A7E0)
+//                  3 byte di riempimento
 //
-// L'ESP32 scarica dal PC il formato TTX1 (gia' decodificato e ripulito):
-//   header 12 byte "TTX1", pagina, sub, 40, 25, flags, lenRegione
-//   nome regione, 1000 ASCII, 1000 colori fg, 1000 colori bg (codici C64)
+// L'ESP32 scarica dal PC il formato TTX1 esteso (gia' decodificato/ripulito):
+//   header 12 byte "TTX1", pagina, sub API, 40, 25, flags (bit7=tail),
+//   lenRegione; nome regione; 1000 ASCII; 1000 fg; 1000 bg (codici C64);
+//   poi 4 TOD + 9 data + subIdx + subCount + clockFlags (16 byte).
 // ******************************************************************************
 static uint8_t tvBg[1000];
+static uint8_t tvTod[4] = {0, 0, 0, 0};
+static char tvDate[9] = {' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '};
+static uint8_t tvSubIdx = 0;
+static uint8_t tvSubCount = 1;
+static uint8_t tvClockFlags = 0;
 
 static bool tvReadExact(WiFiClient *stream, uint8_t *buf, size_t len) {
   size_t got = 0;
@@ -3266,14 +3274,14 @@ static uint8_t tvBuildTemplate() {
   return gbg;
 }
 
-static bool tvFetchPage(uint16_t pageNo) {
+static bool tvFetchPage(uint16_t pageNo, uint8_t subIdxReq) {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("TV: WiFi non connesso");
     return false;
   }
   String url = String("http://") + televideoHost + ":" + String(televideoPort) +
                "/televideo/nazionale/" + String(pageNo) +
-               "/0?format=ttx1";
+               "/idx/" + String((unsigned)subIdxReq) + "?format=ttx1";
   Serial.printf("TV: GET %s\n", url.c_str());
   HTTPClient http;
   http.setTimeout(15000);
@@ -3302,6 +3310,7 @@ static bool tvFetchPage(uint16_t pageNo) {
   }
   uint16_t gotPage = (uint16_t)hdr[4] | ((uint16_t)hdr[5] << 8);
   uint16_t gotSub = (uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8);
+  bool extended = (hdr[10] & 0x80) != 0;
   uint8_t rlen = hdr[11];
   uint8_t discard[64];
   while (rlen > 0) {
@@ -3316,12 +3325,33 @@ static bool tvFetchPage(uint16_t pageNo) {
   bool ok = tvReadExact(stream, menuScreen, 1000) &&
             tvReadExact(stream, menuColors, 1000) &&
             tvReadExact(stream, tvBg, 1000);
+  // default: compatibilita' con server vecchi (senza coda orario/subpage)
+  memset(tvTod, 0, sizeof(tvTod));
+  memset(tvDate, ' ', sizeof(tvDate));
+  tvSubIdx = 0;
+  tvSubCount = 1;
+  tvClockFlags = 0;
+  if (ok && extended) {
+    uint8_t meta[16];
+    if (tvReadExact(stream, meta, sizeof(meta))) {
+      memcpy(tvTod, meta, 4);
+      memcpy(tvDate, meta + 4, 9);
+      tvSubIdx = meta[13];
+      tvSubCount = meta[14] ? meta[14] : 1;
+      tvClockFlags = meta[15];
+    } else {
+      Serial.println("TV: coda orario/sottopagine troncata");
+      ok = false;
+    }
+  }
   http.end();
   if (!ok) {
     Serial.println("TV: payload incompleto");
     return false;
   }
-  Serial.printf("TV: pagina %u/%u ricevuta dal PC\n", gotPage, gotSub);
+  Serial.printf("TV: pagina %u/%u (api %u, %u/%u) ricevuta dal PC, clock flags %02X\n",
+                gotPage, gotSub, (unsigned)gotSub, (unsigned)tvSubIdx + 1,
+                (unsigned)tvSubCount, tvClockFlags);
   return true;
 }
 
@@ -3336,8 +3366,8 @@ static void tvBuildErrorScreen(const char *line1, const char *line2) {
   menuCenter(20, "PRESS A KEY TO RETRY", 15);
 }
 
-static void tvSendTemplate(uint8_t bgColor) {
-  const unsigned int len = 2001;
+static void tvSendTemplate(uint8_t bgColor, bool haveMeta) {
+  const unsigned int len = 2020;
   sendByte((byte)len);
   sendByte((byte)(len >> 8));
   sendByte(0x00);
@@ -3345,6 +3375,22 @@ static void tvSendTemplate(uint8_t bgColor) {
   for (unsigned int i = 0; i < 1000; i++) sendByte(menuScreen[i]);
   for (unsigned int i = 0; i < 1000; i++) sendByte(menuColors[i]);
   sendByte(bgColor);
+  if (haveMeta) {
+    for (int i = 0; i < 4; i++) sendByte(tvTod[i]);
+    for (int i = 0; i < 9; i++) sendByte((byte)tvDate[i]);
+    sendByte(tvSubIdx);
+    sendByte(tvSubCount);
+    sendByte(tvClockFlags);
+  } else {
+    for (int i = 0; i < 4; i++) sendByte(0);
+    for (int i = 0; i < 9; i++) sendByte(' ');
+    sendByte(0);
+    sendByte(1);
+    sendByte(0);
+  }
+  sendByte(0);
+  sendByte(0);
+  sendByte(0);
 }
 
 // ******************************************************************************
@@ -4007,21 +4053,26 @@ void loop() {
       case 120:{        // 120 = Televideo: pagina dal gateway LAN sul PC
         int lo = samReadByte();
         int hi = (lo < 0) ? -1 : samReadByte();
+        int subIn = (hi < 0) ? -1 : samReadByte();
         uint8_t bg = 0;
+        bool haveMeta = false;
         if (lo < 0 || hi < 0) {
           Serial.println("TV: parametri pagina mancanti");
           tvBuildErrorScreen("ERRORE COMANDO", "PARAMETRI MANCANTI");
         } else {
           uint16_t pageNo = (uint16_t)lo | ((uint16_t)hi << 8);
-          Serial.printf("TV: richiesta pagina %u\n", pageNo);
-          if (tvFetchPage(pageNo)) {
+          uint8_t subReq = (subIn >= 0) ? (uint8_t)subIn : 0;
+          Serial.printf("TV: richiesta pagina %u sub %u\n", pageNo,
+                        (unsigned)subReq);
+          if (tvFetchPage(pageNo, subReq)) {
             bg = tvBuildTemplate();
+            haveMeta = true;
           } else {
             tvBuildErrorScreen("PAGINA NON DISPONIBILE", "CONTROLLA SERVER PC");
             bg = 0;
           }
         }
-        tvSendTemplate(bg);
+        tvSendTemplate(bg, haveMeta);
         break;}
 
     //========================================================

@@ -262,14 +262,13 @@ restart
         sta cassette_buffer                 ; 0 = ultimo file ricevuto non e' un SID
         sta $d021                           ; sfondo nero
         sta menu_mode                       ; 0 = main menu
+        sta news_bg
 !ifdef SAM {
         lda #4                              ; build SAM: 5 voci (SD, HELP, BASIC, TALK, NEWS)
 } else {
         lda #8
 }
         sta menu_max
-        lda #0
-        sta news_bg
         lda #1
         sta 646                             ; colore carattere bianco
         lda #0
@@ -293,6 +292,8 @@ restart
         jsr menu_nav_init
 
 main_loop
+        lda autoFlag
+        bne auto_launch
         jsr getin
         beq main_loop
         cmp #17                             ; cursore giu'
@@ -304,6 +305,23 @@ main_loop
 +       cmp #13                             ; invio
         bne main_loop
         jmp menu_enter
+
+; ---------------------------------------------------------------------------
+;  Autolaunch: il PC ha caricato un PRG/SID via HTTP sull'ESP32, che ha
+;  mandato un NMI (autoFlag). Chiediamo il file con il protocollo normale:
+;  cmd 51 con nome vuoto (l'ESP32 sostituisce il file appena caricato), poi
+;  si salta al caricamento della directory (cmd 53 + PRG/SID).
+; ---------------------------------------------------------------------------
+auto_launch
+        lda #0
+        sta autoFlag
+        jsr set_default_irq                ; niente color wash durante il lancio
+        lda #128                            ; nome vuoto: solo terminatore
+        sta TXBUFFER
+        lda #51
+        sta OPTION
+        jsr send_buffer
+        jmp dir_load_file
 
 ; ---------------------------------------------------------------------------
 ;  Voci di menu semplici
@@ -931,7 +949,10 @@ directory
         jsr inc_flash_line
         jsr inc_pointer_line
         jsr set_irq_color
-.key    jsr getin
+.key    lda autoFlag
+        beq .key2
+        jmp auto_launch
+.key2   jsr getin
         beq .key
         cmp #133                            ; F1: pagina precedente
         bne .f7
@@ -994,9 +1015,10 @@ directory
         jsr send_buffer
         lda TXBUFFER
         cmp #47                             ; '/' = voce di directory
-        bne .notdir
+        bne dir_load_file
         jmp .newdir
-.notdir lda #53                             ; ricevi il file
+dir_load_file
+        lda #53                             ; ricevi il file
         sta OPTION
         jsr receive_buffer
         jsr wait_rx_long
@@ -1005,14 +1027,11 @@ directory
         lda #0
         sta koala_ok
         jsr play_SID                        ; e' un SID
-        lda cassette_buffer+1
-        sta sid_init_lo
-        lda cassette_buffer+2
-        sta sid_init_hi
-        lda cassette_buffer+3
-        sta sid_play_lo
-        lda cassette_buffer+4
-        sta sid_play_hi
+        ldx #3
+.sidcp  lda cassette_buffer+1,x
+        sta sid_init_lo,x
+        dex
+        bpl .sidcp
         lda cassette_buffer+5
         sta sid_conflict
         and #$40                            ; SID sopra il menu template?
@@ -1045,6 +1064,8 @@ directory
         beq .done                           ; entry = 0: torna al menu
         lda #$37                            ; BASIC/Kernal/I-O per il PRG caricato
         sta $01
+        jsr $e453                           ; rimette i vettori BASIC (puo' averli
+        jsr $e3bf                           ; sporcati un SID) e punta TXTTAB/MEMSIZ
         jsr $a659                           ; CLR
         jsr $a533                           ; rilega le righe BASIC
         lda #0
@@ -1572,7 +1593,11 @@ SID_init
         lda #$36
         sta $01
         cli
-.loop   jsr getin
+.loop   lda autoFlag                    ; nuovo SID caricato dal PC?
+        beq .keys
+        dec autoFlag
+        beq .next                           ; .next manda 68: l'ESP32 serve il nuovo
+.keys   jsr getin
         cmp #32
         beq .stop
         cmp #136                            ; F7: SID successivo
@@ -1744,8 +1769,11 @@ news_source !byte 0
 msg_lo      !byte 0
 msg_hi      !byte 0
 
-TXBUFFER    !pet "test message", 128
-            !fill 30, 0
+; TXBUFFER nel cassette buffer ($0342-$036A): libera ~43 byte nel codice
+; ($C000-$CFFF). Non serve un contenuto iniziale: viene riempito da
+; read_from_screen (o dal marker di autolaunch) prima di ogni uso.
+TXBUFFER = $0342
+autoFlag    !byte 0
 
 ; ---------------------------------------------------------------------------
 ;  SOLO CARTUCCIA: ESP32 reale (NMI, handshake, scroller news)
@@ -1791,7 +1819,7 @@ nmi
         beq .complete
 .notdata
         cmp #1
-        bne .complete                       ; fermo: NMI spurio
+        bne .async                          ; fermo: NMI di notifica autolaunch
         ldy RYINDEX
         lda $df00
         sta ptr2,y                          ; byte 0,1 -> ptr2 (lunghezza); 2,3 -> ptr1 (indirizzo)
@@ -1816,6 +1844,8 @@ nmi
         sta RXFULL
 .exit   +popreg
         rti
+.async  inc autoFlag
+        jmp .exit
 
 !zone esp
 !ifdef SAM {

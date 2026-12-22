@@ -365,6 +365,56 @@ On boot the firmware:
 Useful serial log (115200): requested file name,
 `PRG: load $xxxx, entry $xxxx`, `SID: load $xxxx, N byte`, SD errors.
 
+### Upload from the PC and auto-run (PRG / SID)
+
+When WiFi is connected the ESP32 also runs a small HTTP server on port 80;
+its address is printed on the serial log as `UPLOAD: http://<ip>/`. Open it
+in a browser (drag & drop page with progress bar and live status) or upload
+with `curl`:
+
+```bash
+curl -F "file=@game.prg" http://<esp32-ip>/upload
+curl -F "file=@tune.sid" http://<esp32-ip>/upload
+```
+
+- The file is saved in `/upload/<name>` on the SD card (`.prg` or `.sid`
+  only, max 65535 bytes, filename sanitised to 37 characters).
+- After the upload the ESP32 sends an NMI to the running C64 menu: the C64
+  picks up the new file immediately with commands 51/53 and launches it,
+  without touching the keyboard or navigating the directory.
+  - **PRG**: loaded and started exactly like a file selected from the menu.
+  - **SID**: must already be relocated to `$4000-$BFFF` (for example with
+    `sidreloc`, see [SID files](#sid-files)); it starts playing at once,
+    `SPACE` returns to the menu, `F1/F7` skip previous/next SID in `/upload`.
+    Uploading another SID **while a SID is playing** stops the current one and
+    starts the new one immediately; uploading a PRG while a SID is playing
+    stops the SID, returns to the menu and launches the PRG.
+- The C64 must be in the menu (main menu or directory screen). If it is busy
+  elsewhere, the auto-run happens the next time the menu loop is active.
+- The HTTP server has no authentication: use it only on a trusted local
+  network. It runs in a dedicated FreeRTOS task pinned to **core 0** (the
+  C64 bus is served by the Arduino `loop()` on core 1), so the C64 stays
+  responsive during the upload; a recursive mutex serialises access to the
+  SD card between the two cores.
+- Rebuild the menu PRGs on the SD card after updating the assembly:
+  `acme -DCART=1 -DPRGAUTO=1 c64esp32cart.asm` (`espnewsauto.prg`) and
+  `acme -DCART=1 -DPRGAUTO=1 -DSAM=1 c64esp32cart.asm` (`espsamauto.prg`).
+
+### Direct upload from the EPROM boot menu (no menu needed)
+
+The boot loader in the 27C512 EPROM (`boot_loader.inc`) also listens for
+uploads: while the C64 is showing `PRESS 1 OR 2` you can send a PRG or SID
+from the PC and it is loaded and started directly, without loading
+`espnewsauto.prg`.
+
+- PRG: received at its load address, BASIC pointers/vectors re-initialised
+  (`$e453`, `$e3bf`, `CLR`, relink) and entry jumped like from the menu.
+- SID: relocated to `$4000-$BFFF`; the bootstrap contains a small NMI/raster
+  player. `SPACE` returns to the boot menu, and uploading another file while
+  the SID plays switches to it immediately.
+- This requires the updated EPROM image (`W27C512_c64esp8kBOOT.bin`, built
+  with `acme bootstrap.asm` + `tools/make_eprom_image.sh all`).
+
 Two separate test sketches exist and are not used in production:
 
 ```bash

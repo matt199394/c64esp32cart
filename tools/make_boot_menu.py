@@ -88,6 +88,9 @@ def build():
     for x in range(1, COLS - 1):
         s.col[15 * COLS + x] = 1
 
+    s.center(17, "ESP32 WAITING FOR PRG OR SID", 3)
+    s.center(18, "OVER LOCAL NETWORK", 3)
+
     s.put(20, 5, "8K EPROM + ESP32 SD CARD", 11)
     return s
 

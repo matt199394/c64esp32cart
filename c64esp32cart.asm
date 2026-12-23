@@ -248,12 +248,8 @@ main_init
 !zone restart
 restart
         jsr set_default_irq
-        lda #$36                            ; BASIC ROM spenta: $A000-$BFFF e' RAM
-        sta $01                             ; il menu puo' usare la RAM sotto la ROM BASIC
-        lda $dd00
-        and #$fc
-        ora #$03                            ; VIC bank 0
-        sta $dd00
+        jsr set01_36
+        jsr set_vic_bank0
         lda #1
         sta $cc                             ; cursore KERNAL spento nel menu
         lda #14
@@ -276,12 +272,7 @@ restart
 .clr    sta $d400,x                         ; azzera SID (ora anche $d400)
         dex
         bpl .clr
-        lda #$1b
-        sta $d011                           ; text mode, 25 rows
-        lda #23
-        sta $d018                           ; minuscolo
-        lda #$c8
-        sta $d016                           ; 40 colonne, no scroll
+        jsr set_text_menu_vic
 !ifdef CART {
         jsr menu_prepare                    ; screen+colori ricevuti dall'ESP32
 } else {
@@ -872,8 +863,7 @@ slideshow_sid_stop
 .sil    sta $d400,x
         dex
         bpl .sil
-        lda #$37
-        sta $01
+        jsr set01_37
         cli
         rts
 
@@ -1062,14 +1052,12 @@ dir_load_file
         lda PRG_ENTRY
         ora PRG_ENTRY+1
         beq .done                           ; entry = 0: torna al menu
-        lda #$37                            ; BASIC/Kernal/I-O per il PRG caricato
-        sta $01
+        jsr set01_37
         jsr $e453                           ; rimette i vettori BASIC (puo' averli
         jsr $e3bf                           ; sporcati un SID) e punta TXTTAB/MEMSIZ
         jsr $a659                           ; CLR
         jsr $a533                           ; rilega le righe BASIC
-        lda #0
-        sta $cc
+        jsr restore_basic_charset           ; charset maiuscolo di default
         jmp (PRG_ENTRY)
 .done   jmp restart
 
@@ -1335,40 +1323,25 @@ show_msg
 ;  Attese
 ; ---------------------------------------------------------------------------
 !zone wait
-; attende la fine della ricezione (rxState = 0), massimo circa 5 secondi
+; attende la fine della ricezione (rxState = 0): timeout ~8,5 s
 wait_rx
-        lda $a2
-        sta wait_t0
-.w      lda rxState
-        beq .ok
-        lda $a2
-        sec
-        sbc wait_t0
-        cmp #250
-        bcc .w
-        lda #0
-        sta rxState                         ; timeout: abbandona
-.ok     rts
-
-; ---------------------------------------------------------------------------
-;  Attesa lunga per comandi che usano Internet (NEWS/API)
-;  Circa 8 giri del contatore jiffy = ~34 secondi.
-; ---------------------------------------------------------------------------
-!zone waitlong
+        lda #2
+        bne wait_common
+; Attesa lunga per comandi che usano Internet (NEWS/API):
+; 8 giri del contatore jiffy = ~34 secondi.
 wait_rx_long
+        lda #8
+wait_common
+        sta wait_wrap
         lda $a2
         sta wait_t0
-        lda #0
-        sta wait_wrap
 .loop   lda rxState
         beq .ok
         lda $a2
         cmp wait_t0
         bcs .nowrap
-        inc wait_wrap
-        lda wait_wrap
-        cmp #8
-        bcs .timeout
+        dec wait_wrap
+        beq .timeout
 .nowrap lda $a2
         sta wait_t0
         jmp .loop
@@ -1392,14 +1365,51 @@ delay
 ; ---------------------------------------------------------------------------
 !zone run_prg
 run_prg
-        lda #$37                            ; BASIC/Kernal/I-O per il ritorno a BASIC
-        sta $01
+        jsr set01_37
+        jsr restore_basic_charset           ; charset maiuscolo di default
         lda #0
-        sta $cc                             ; cursore normale in BASIC
+        sta $cc                             ; cursore KERNAL attivo in BASIC
         jsr $a659                           ; CLR
         jsr $a533                           ; rilega le righe
         jsr $e37b                           ; warm start BASIC (non ritorna)
-        jmp $a7ae
+
+; Piccoli helper per non duplicare le stesse scritture VIC/$01 nel codice.
+set_text_menu_vic
+        lda #$1b
+        sta $d011
+        lda #$17
+        sta $d018
+        lda #$c8
+        sta $d016
+        rts
+set_d011_1b
+        lda #$1b
+        sta $d011
+        rts
+set_vic_bank0
+        lda $dd00
+        and #$fc
+        ora #$03
+        sta $dd00
+        rts
+set01_36
+        lda #$36
+        sta $01
+        rts
+set01_37
+        lda #$37
+        sta $01
+        rts
+
+; Il menu usa il charset minuscolo ($d018=23); prima di lanciare un PRG
+; (o tornare a BASIC) riporta il charset maiuscolo di default ($15).
+; NB: NON azzerare $cc qui: $cc=0 riattiva il cursore lampeggiante del KERNAL,
+; che nei giochi con charset custom (es. Minesweeper 2019) toggla il bit 7
+; del codice carattere sotto il cursore e mostra un glifo sbagliato (croce).
+restore_basic_charset
+        lda #$15
+        sta $d018
+        rts
 
 ; ---------------------------------------------------------------------------
 ;  Ora (TOD del CIA1) dalla prima riga di testo "xxxxx: HH:MM:SS"
@@ -1435,8 +1445,7 @@ koala_prepare
         bne .rest
 
         ; copia video matrix e color RAM leggendo la RAM sotto la ROM
-        lda #$36
-        sta $01                 ; BASIC ROM off, Kernal e I/O on
+        jsr set01_36
         lda #$00
         sta $d020
         lda BACKGROUND
@@ -1460,8 +1469,7 @@ koala_prepare
         sta $dae8,x
         inx
         bne .l
-        lda #$37
-        sta $01                 ; ripristina la configurazione normale
+        jsr set01_37
         rts
 
 ; mostra l'immagine Koala caricata riusando lo slideshow, senza SID
@@ -1480,10 +1488,7 @@ koala_slide
 
         lda #1
         sta $cc
-        lda $dd00
-        and #$fc
-        ora #$03                            ; VIC bank 0
-        sta $dd00
+        jsr set_vic_bank0
         lda #$3b
         sta $d011
         lda #$18
@@ -1523,12 +1528,7 @@ slide_text_mode
 !ifdef CART {
         jsr clear_screen_text               ; blank/black screen between slides
 } else {
-        lda #$1b
-        sta $d011
-        lda #$17
-        sta $d018
-        lda #$c8
-        sta $d016
+        jsr set_text_menu_vic
 }
         lda #1                              ; cursore spento anche nello schermo nero
         sta $cc
@@ -1559,8 +1559,7 @@ play_SID
         sta OPTION
         jsr receive_buffer
         jsr wait_rx
-        lda #$36                            ; $A000 = RAM per leggere il template
-        sta $01
+        jsr set01_36
         jsr show_a000_template
         lda #55                             ; codice del SID
         sta OPTION
@@ -1568,8 +1567,7 @@ play_SID
         jsr wait_rx_long
 
         sei
-        lda #$36                            ; BASIC off, Kernal e I/O on
-        sta $01
+        jsr set01_36
         ldx #<IRQ_SIDplay
         ldy #>IRQ_SIDplay
         stx $0314
@@ -1578,20 +1576,20 @@ play_SID
         sta $d012
         lda #$7f
         sta $dc0d                           ; niente IRQ da CIA: solo raster
-        lda #$1b
-        sta $d011
+        jsr set_d011_1b
         lda #$01
         sta $d019                           ; azzera eventuale IRQ raster pendente
         sta $d01a
+        jmp .reinit
+.reinit sei
         lda #$35                            ; tutta RAM + I/O durante init
         sta $01
-        lda #0
-        tax
-        tay
+        lda cassette_buffer+7               ; tune corrente (0-based)
+        ldx #0
+        ldy #0
 SID_init
         jsr $1000
-        lda #$36
-        sta $01
+        jsr set01_36
         cli
 .loop   lda autoFlag                    ; nuovo SID caricato dal PC?
         beq .keys
@@ -1604,30 +1602,42 @@ SID_init
         beq .next
         cmp #133                            ; F1: SID precedente
         beq .prev
+        cmp #134                            ; F3: tune precedente
+        beq .ptune
+        cmp #135                            ; F5: tune successiva
+        beq .ntune
         jmp .loop
 .next   lda #68
         jmp .load
 .prev   lda #69
 .load   sta sid_cmd
         jsr stop_SID
-        lda #$1b                            ; il SID puo' aver cambiato il VIC
-        sta $d011
-        lda #$17
-        sta $d018
-        lda #$c8
-        sta $d016
-        lda $dd00
-        and #$fc
-        ora #$03                            ; VIC bank 0
-        sta $dd00
+        jsr set_text_menu_vic               ; il SID puo' aver cambiato il VIC
+        jsr set_vic_bank0
         lda sid_cmd
         sta OPTION
         jsr receive_buffer
         jsr wait_rx
         lda SIZE
-        cmp #6
+        cmp #8
         bne .stopped
         jmp .reload
+.ptune  lda cassette_buffer+7
+        bne .ptdec
+        lda cassette_buffer+6
+        beq .loop
+.ptdec  sec
+        sbc #1
+        jmp .settune
+.ntune  lda cassette_buffer+7
+        clc
+        adc #1
+        cmp cassette_buffer+6
+        bcc .settune
+        lda #0
+        beq .settune
+.settune sta cassette_buffer+7
+        jmp .reinit
 .stop   jsr stop_SID
 .stopped rts
 
@@ -1640,8 +1650,7 @@ IRQ_SIDplay
         sta $01
 SID_play
         jsr $1003
-        lda #$36
-        sta $01
+        jsr set01_36
         dec $d020
         jmp $ea31
 
@@ -1662,8 +1671,7 @@ sid_init_once
         sta $01
 SID_init_call
         jsr $1000
-        lda #$36
-        sta $01
+        jsr set01_36
         rts
 
 sid_play_once
@@ -1671,8 +1679,7 @@ sid_play_once
         sta $01
 SID_play_call
         jsr $1003
-        lda #$36
-        sta $01
+        jsr set01_36
         rts
 
 stop_SID
@@ -1691,8 +1698,7 @@ stop_SID
         dey
         bne .l
         jsr $ff84                           ; IOINIT (rimette il CIA a posto)
-        lda #$37
-        sta $01                             ; (prima restava $36: BASIC irraggiungibile)
+        jsr set01_37
         cli
         rts
 
@@ -2002,8 +2008,7 @@ news
         sta $0314
         lda #$ea
         sta $0315
-        lda #$1b
-        sta $d011                           ; torna in modalita' testo
+        jsr set_d011_1b
         lda #$17
         sta $d018
         lda #$c8
@@ -2012,8 +2017,7 @@ news
         sta split_mode
         sta sid_bg_active
         jsr $ff84                           ; IOINIT
-        lda #$37
-        sta $01                             ; ripristina BASIC/Kernal/I-O
+        jsr set01_37
         cli
         rts
 
@@ -2105,14 +2109,12 @@ copy920
 show_seq
         lda $01
         pha
-        lda #$36                            ; BASIC ROM off: $A000 e' RAM
-        sta $01
+        jsr set01_36
         lda #$93
         jsr $ffd2                           ; clear screen + home
         lda #%00010100
         sta $d018                           ; charset ROM
-        lda #$1b
-        sta $d011
+        jsr set_d011_1b
         lda SIZE
         sta seq_cnt
         lda SIZE+1
@@ -2249,8 +2251,7 @@ art_tick
 .at_after  jsr clear_bottom
         lda #%00010100
         sta $d018
-        lda #$1b
-        sta $d011
+        jsr set_d011_1b
         lda #0
         sta RXFULL
 
@@ -2270,10 +2271,7 @@ set_scroller_irq
 
 .koala  jsr koala_prepare
         jsr clear_bottom
-        lda $dd00
-        and #$fc
-        ora #$03                            ; VIC bank 0
-        sta $dd00
+        jsr set_vic_bank0
 
 .common lda #0
         sta ptr1
@@ -2339,8 +2337,7 @@ clear_screen_text
         lda #32
         inx
         bne .clr
-        lda #$1b
-        sta $d011
+        jsr set_d011_1b
         lda #%00010100
         sta $d018
         lda #$c8
@@ -2369,8 +2366,7 @@ irq1
         sta $0315
         lda #250
         sta $d012
-        lda #$1b
-        sta $d011                           ; bottom in text mode
+        jsr set_d011_1b
         lda #%00010010
         sta $d018                           ; bottom: font 2x2 a $0800
         lda scroll_x

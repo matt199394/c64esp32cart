@@ -244,12 +244,21 @@ static String auErr = "";
 static bool auStarted = false;
 static volatile bool autoPending = false; // file caricato, in attesa del C64
 static volatile bool autoNotify = true;   // da mandare NMI appena il C64 e' fermo
+static volatile bool autoResetReq = false; // upload: resetta la C64 al menu di boot
+static volatile uint32_t autoNotifyAt = 0; // NMI non prima di questo millis()
+static volatile uint32_t autoFallbackAt = 0; // se l'NMI non basta, reset dopo questo
 static volatile bool autoIsSid = false;
 static volatile size_t autoSize = 0;
 static char autoName[64] = "";
 static portMUX_TYPE autoMux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t lastC64Activity = 0;
 #define AU_MAX_SIZE 65535
+#define C64_BOOT_READY_MS 2000UL  // dopo il reset: attesa boot menu prima dell'NMI
+                                          // (1,2 s non basta: il coldstart/RAMTAS
+                                          // e' ancora in corso e l'NMI lo blocca)
+#define AUTO_NOTIFY_RETRY_MS 600UL // ritenta l'NMI se il C64 non ha ancora risposto
+#define AUTO_FALLBACK_MS 800UL     // se il C64 non risponde all'NMI (PRG in
+                                   // esecuzione), resetta e riparti dal bootstrap
 
 // Mutex ricorsivo per la SD: il webserver gira sul core 0, il bus C64 sul
 // core 1; entrambi possono leggere/scrivere la SD.
@@ -2031,7 +2040,10 @@ static String auSanitize(const String &raw) {
   return clean + extClean;
 }
 
-// Accetta solo SID gia' rilocati in area sicura ($4000-$BFFF).
+// SID inviati dal PC: li suona il player del bootstrap, che carica i dati
+// all'indirizzo dichiarato nel file. Non serve piu' rilocarli in $4000-$BFFF;
+// restano vietate solo le aree che il bootstrap usa (RAM bassa/stack/vettori,
+// codice del loader a $C000-$CFFF, I/O a $D000-$DFFF).
 static bool auCheckSid(const String &path, String &why) {
   SdGuard sdg;
   File f = SD.open(path);
@@ -2072,8 +2084,20 @@ static bool auCheckSid(const String &path, String &why) {
   }
   uint32_t dataLen = fsz - dataStart;
   uint32_t loadEnd = (uint32_t)loadStart + dataLen - 1;
-  if (loadStart < 0x4000 || loadEnd > 0xBFFF) {
-    why = "SID non rilocato: serve load in $4000-$BFFF";
+  if (loadEnd > 0xFFFF) {
+    why = "SID: fine dati oltre $FFFF";
+    return false;
+  }
+  if (loadStart < 0x0400) {
+    why = "SID: area riservata al bootstrap ($0000-$03FF)";
+    return false;
+  }
+  if (loadStart <= 0xCFFF && loadEnd >= 0xC000) {
+    why = "SID: area riservata al loader ($C000-$CFFF)";
+    return false;
+  }
+  if (loadStart <= 0xDFFF && loadEnd >= 0xD000) {
+    why = "SID: area I/O non valida ($D000-$DFFF)";
     return false;
   }
   Serial.printf("UPLOAD: SID range $%04X-$%04X\n", loadStart, (unsigned)loadEnd);
@@ -2138,8 +2162,8 @@ button.ghost{background:#22304f;color:var(--cyan);box-shadow:0 2px 0 #0d162a;bor
 <div id="status" class="status info">Nessun file selezionato.</div>
 <div class="notes">
 <b>PRG</b>: massimo 65535 byte, viene salvato in <code>/upload</code> e avviato come dal menu.<br>
-<b>SID</b>: deve essere gia' rilocato in <code>$4000-$BFFF</code>; parte subito, <code>SPACE</code> torna al menu.<br>
-Il C64 deve trovarsi nel menu (principale o directory). Il server gira sul core 0 dell'ESP32.<br>
+<b>SID</b>: nessuna rilocazione richiesta (evita solo le aree del bootstrap: <code>$0000-$03FF</code>, <code>$C000-$DFFF</code>); parte subito, <code>SPACE</code> torna al menu.<br>
+Prima dell'avvio la C64 viene resettata automaticamente: riparte il menu di boot e il file viene caricato. Il server gira sul core 0 dell'ESP32.<br>
 Alternativa da terminale: <code>curl -F "file=@gioco.prg" http://IP-ESP32/upload</code>
 </div>
 </div>
@@ -2165,7 +2189,7 @@ function pick(f){
  fileBox.innerHTML='File selezionato: <b>'+esc(name)+'</b> ('+human(f.size)+')';
  sendBtn.disabled=false;
  bar.style.display='none';barFill.style.width='0%';
- setStatus(low.endsWith('.sid')?'SID pronto: verra\' controllato che sia rilocato in $4000-$BFFF.':'PRG pronto per l\'invio.','info');
+ setStatus(low.endsWith('.sid')?'SID pronto: verra\' controllato solo l\'header.':'PRG pronto per l\'invio.','info');
 }
 drop.addEventListener('click',()=>fileInput.click());
 drop.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();fileInput.click();}});
@@ -2299,6 +2323,9 @@ static void auUploadHandler() {
       autoSize = auSize;
       autoPending = true;
       autoNotify = true;
+      autoNotifyAt = millis();           // prima prova l'NMI (menu/bootstrap)
+      autoFallbackAt = millis() + AUTO_FALLBACK_MS;
+      autoResetReq = false;              // se non risponde, reset nel loop
       portEXIT_CRITICAL(&autoMux);
       Serial.printf("UPLOAD: /upload/%s, %u byte -> autolaunch %s\n",
                     auName.c_str(), (unsigned)auSize,
@@ -2688,7 +2715,12 @@ static void buildSidScreen() {
     menuLeft(row++, 4, line.c_str(), 1);
   }
 
-  menuLeft(19, 6, "F1 PREV - F7 NEXT - SPACE MENU", 3);
+  String tuneLine = "TUNES: ";
+  tuneLine += String(SID_number_of_tunes ? SID_number_of_tunes : 1);
+  menuCenter(18, tuneLine.c_str(), 3);
+  menuCenter(19, "F1 PREV SID - F7 NEXT SID", 3);
+  menuCenter(20, "F3 PREV TUNE - F5 NEXT TUNE", 3);
+  menuCenter(21, "SPACE = MENU", 3);
 }
 
 static void sendScreenTemplate(uint8_t destHigh) {
@@ -3401,6 +3433,31 @@ void loop() {
     // pulsante di reset della cartuccia (GPIO15): reset di ESP32 + C64
     pollResetButton();
 
+    // Nuovo upload dal PC: reset automatico della C64 cosi' riparte il menu
+    // del bootstrap (serve l'EPROM mappata durante il reset) e poi arriva
+    // l'NMI di autolaunch. Evita il reset manuale quando e' in esecuzione un
+    // PRG/SID che non gestisce l'autoFlag.
+    if (autoResetReq) {
+      autoResetReq = false;
+      digitalWrite(oC64RST, !invert_Reset);  // tengo la C64 in reset
+      exromRemap("reset per nuovo upload");  // EPROM mappata a $8000
+      dataFromC64 = false;
+      io2 = false;
+      bootPending = false;
+      sendFailed = false;
+      delay(250);
+      digitalWrite(oC64RST, invert_Reset);   // rilascio: parte il coldstart
+      lastC64Activity = millis();
+      portENTER_CRITICAL(&autoMux);
+      if (autoPending) {
+        autoNotify = true;
+        autoNotifyAt = millis() + C64_BOOT_READY_MS;
+      }
+      autoFallbackAt = 0;
+      portEXIT_CRITICAL(&autoMux);
+      Serial.println("RESET: C64 resettata per il nuovo upload, menu di boot");
+    }
+
     if (dataFromC64){
     lastC64Activity = millis();
     // Cattura SUBITO il comando: ch e' volatile e l'ISR lo riscrive ad ogni
@@ -3472,6 +3529,7 @@ void loop() {
     hadAuto = true;
     autoPending = false;
     autoNotify = false;
+    autoFallbackAt = 0;
     strncpy(autoBuf, autoName, sizeof(autoBuf) - 1);
     autoBuf[sizeof(autoBuf) - 1] = 0;
     autoSid = autoIsSid;
@@ -3758,9 +3816,22 @@ void loop() {
     }
 
     dataFile.seek(dataStart);
-    for (unsigned long i = 0; i < outbuffersize; i++) {
-              outbuffer[i] = dataFile.read();
-          }
+    {
+      // Lettura in blocco: con i SID grossi (es. 32 KB) il ciclo byte per
+      // byte superava il timeout del menu C64 (wait_rx ~4 s) e desincronizzava
+      // la ricezione del comando successivo.
+      size_t got = 0;
+      while (got < outbuffersize) {
+        int r = dataFile.read((uint8_t *)outbuffer + got,
+                              outbuffersize - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+      }
+      if (got < outbuffersize) {
+        Serial.printf("SID: letti %u/%lu byte\n", (unsigned)got,
+                      (unsigned long)outbuffersize);
+      }
+    }
 
  
             PLAYABLE_SID = Compatibility_check();
@@ -3780,7 +3851,15 @@ void loop() {
           Serial.printf("SID range: $%04X-$%04X, conflict mask: %02X\n",
                         SID_load_start, (unsigned)(sidEnd & 0xFFFF), sid_conflicts);
 
-          sendByte((byte)(6));
+          // 8 byte di header a cassette_buffer ($033c):
+          // flag, init lo/hi, play lo/hi, conflict mask, num tunes, tune 0-based
+          uint8_t sidTunes = SID_number_of_tunes;
+          if (sidTunes == 0) sidTunes = 1;
+          uint8_t sidDefTune = SID_default_tune;
+          if (sidDefTune == 0) sidDefTune = 1;
+          if (sidDefTune > sidTunes) sidDefTune = sidTunes;
+          sidDefTune--;                 // PSID: startSong e' 1-based
+          sendByte((byte)(8));
           sendByte((byte)(0)); 
           sendByte(0x3c);    //cassette_buffer    
           sendByte(0x03);
@@ -3791,6 +3870,8 @@ void loop() {
           sendByte((byte)(SID_play));
           sendByte((byte)(SID_play>>8));
           sendByte((byte)(sid_conflicts));
+          sendByte((byte)(sidTunes));
+          sendByte((byte)(sidDefTune));
 
           
           
@@ -3844,6 +3925,7 @@ void loop() {
             autoBuf[sizeof(autoBuf) - 1] = 0;
             autoPending = false;
             autoNotify = false;
+            autoFallbackAt = 0;
             doAutoSid = true;
           } else {
             // E' un PRG: ferma il SID e torna al menu; l'NMI lo lancia dopo.
@@ -4096,13 +4178,17 @@ void loop() {
       outByte(0xFF);
       // Notifica autolaunch: aspetta ~150 ms di quiete sul bus C64 (cosi' il
       // C64 non e' a meta' di un comando) poi manda un NMI che imposta
-      // autoFlag nel menu (rxState=0).
-      if (autoNotify && autoPending &&
+      // autoFlag nel menu (rxState=0). Dopo un reset automatico l'NMI viene
+      // ritentato finche' il C64 non consuma autoPending (comando 51), perche'
+      // il primo potrebbe arrivare durante il coldstart prima del menu.
+      if (autoNotify && autoPending && !autoResetReq &&
+          (int32_t)(millis() - autoNotifyAt) >= 0 &&
           (uint32_t)(millis() - lastC64Activity) > 150) {
         bool doNotify = false;
         portENTER_CRITICAL(&autoMux);
-        if (autoNotify && autoPending) {
-          autoNotify = false;
+        if (autoNotify && autoPending && !autoResetReq &&
+            (int32_t)(millis() - autoNotifyAt) >= 0) {
+          autoNotifyAt = millis() + AUTO_NOTIFY_RETRY_MS;
           doNotify = true;
         }
         portEXIT_CRITICAL(&autoMux);
@@ -4117,6 +4203,23 @@ void loop() {
     if (bootPending && (millis() - bootPendingAt) > BOOT_CONFIRM_MS) {
       bootPending = false;
       exromRemap("112 spurio, nessun 51 dopo");
+    }
+
+    // Upload: prima si prova l'NMI (menu del bootstrap o menu principale).
+    // Se il C64 non risponde (PRG in esecuzione) scatta il reset automatico.
+    if (autoPending && !autoResetReq && autoFallbackAt != 0 &&
+        (int32_t)(millis() - autoFallbackAt) >= 0) {
+      bool needReset = false;
+      portENTER_CRITICAL(&autoMux);
+      if (autoPending && !autoResetReq && autoFallbackAt != 0 &&
+          (int32_t)(millis() - autoFallbackAt) >= 0) {
+        autoResetReq = true;
+        autoFallbackAt = 0;
+        needReset = true;
+      }
+      portEXIT_CRITICAL(&autoMux);
+      if (needReset)
+        Serial.println("AUTO: C64 non risponde all'NMI, reset automatico");
     }
 
     // diagnostica: ogni 2 s dice se il C64 sta leggendo $DF00 (in attesa)

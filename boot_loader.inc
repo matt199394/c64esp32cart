@@ -349,6 +349,76 @@ copy_page
         bne copy_page
         rts
 
+; copia esattamente 1000 byte da (ptr1) a (ptr2)
+copy_1000
+        ldx #3
+        jsr copy_page
+        ldy #0
+        ldx #232
+c1000b  lda (ptr1),y
+        sta (ptr2),y
+        iny
+        dex
+        bne c1000b
+        rts
+
+; schermata info SID (dal comando 56): 1000 byte screen + 1000 colori a
+; $A000; la copia in $0400/$D800 con il charset minuscolo come il menu.
+show_sid_template
+        ; salva schermo e colori del menu di avvio in $C500/$C8E8: la zona
+        ; $C000-$CFFF non viene mai toccata dal SID, cosi' SPACE lo ripristina
+        lda #$00
+        sta ptr1
+        lda #$04
+        sta ptr1+1
+        lda #$00
+        sta ptr2
+        lda #$c5
+        sta ptr2+1
+        jsr copy_1000
+        lda #$00
+        sta ptr1
+        lda #$d8
+        sta ptr1+1
+        lda #$e8
+        sta ptr2
+        lda #$c8
+        sta ptr2+1
+        jsr copy_1000
+
+        lda $dd00
+        and #$fc
+        ora #$03                            ; VIC bank 0
+        sta $dd00
+        lda #$1b
+        sta $d011
+        lda #23                             ; charset minuscolo
+        sta $d018
+        lda #$c8
+        sta $d016
+        lda #0
+        sta $d021
+        lda #14
+        sta $d020
+        lda #$00
+        sta ptr1
+        lda #$a0
+        sta ptr1+1
+        lda #$00
+        sta ptr2
+        lda #$04
+        sta ptr2+1
+        jsr copy_1000
+        lda #<($a000+1000)
+        sta ptr1
+        lda #>($a000+1000)
+        sta ptr1+1
+        lda #$00
+        sta ptr2
+        lda #$d8
+        sta ptr2+1
+        jmp copy_1000
+
 ; template del menu: 1024 byte (4 pagine) dall'EPROM alla screen RAM
 copy_menu_screen
         lda #<boot_menu_screen
@@ -444,8 +514,8 @@ auto_launch
         jsr $e3bf                           ; TXTTAB/MEMSIZ (RAM pulita)
         jsr $a659                           ; CLR
         jsr $a533                           ; rilega le righe BASIC
-        lda #0
-        sta $cc
+        lda #1                              ; cursore KERNAL spento: con charset
+        sta $cc                             ; custom il blink mostrerebbe glifi errati
         jmp (PRG_ENTRY)
 
 auto_basic
@@ -476,6 +546,11 @@ auto_sid
 .hasplay
         lda #$36                            ; BASIC ROM off: $A000-$BFFF RAM
         sta $01
+        lda #56                             ; schermata info SID -> $A000
+        sta OPTION
+        jsr receive_buffer
+        jsr wait_rx_long
+        jsr show_sid_template
         lda #55                             ; dati SID
         sta OPTION
         jsr receive_buffer
@@ -496,9 +571,14 @@ auto_sid
         lda #$01
         sta $d019
         sta $d01a
-        lda #0
-        tax
-        tay
+        jmp sid_reinit
+sid_reinit
+        sei
+        lda #$35                            ; tutta RAM + I/O per init/play
+        sta $01
+        lda $0343                           ; tune corrente (0-based)
+        ldx #0
+        ldy #0
 sid_init_call
         jsr $1000
         lda #$36
@@ -510,7 +590,31 @@ auto_sid_loop
         jsr $ffe4
         cmp #32                             ; SPACE: ferma
         beq .stop
+        cmp #134                            ; F3: tune precedente
+        beq sid_ptune
+        cmp #135                            ; F5: tune successiva
+        beq sid_ntune
         jmp auto_sid_loop
+sid_ptune
+        lda $0343
+        bne sid_ptdec
+        lda $0342
+        beq auto_sid_loop
+sid_ptdec
+        sec
+        sbc #1
+        jmp sid_settune
+sid_ntune
+        lda $0343
+        clc
+        adc #1
+        cmp $0342
+        bcc sid_settune
+        lda #0
+        beq sid_settune
+sid_settune
+        sta $0343
+        jmp sid_reinit
 .reload
         lda #0
         sta autoFlag
@@ -571,6 +675,25 @@ boot_sid_stop
         sta $d020                           ; bordo azzurro
         lda #1
         sta $cc
+        ; ripristina schermo e colori del menu di avvio
+        lda #$00
+        sta ptr1
+        lda #$c5
+        sta ptr1+1
+        lda #$00
+        sta ptr2
+        lda #$04
+        sta ptr2+1
+        jsr copy_1000
+        lda #$e8
+        sta ptr1
+        lda #$c8
+        sta ptr1+1
+        lda #$00
+        sta ptr2
+        lda #$d8
+        sta ptr2+1
+        jsr copy_1000
         cli
         rts
 
